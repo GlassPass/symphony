@@ -89,7 +89,11 @@ Minimal example:
 ---
 tracker:
   kind: linear
+  # Use team_key for team issue prefixes such as DEV-123, or project_slug for Linear Projects.
+  team_key: "..."
   project_slug: "..."
+  # Optional. Defaults to assignee. Use delegate for native Linear app-user agents.
+  routing: assignee
 workspace:
   root: ~/code/workspaces
 hooks:
@@ -128,6 +132,9 @@ Notes:
 - If a hook needs `mise exec` inside a freshly cloned workspace, trust the repo config and fetch
   the project dependencies in `hooks.after_create` before invoking `mise` later from other hooks.
 - `tracker.api_key` reads from `LINEAR_API_KEY` when unset or when value is `$LINEAR_API_KEY`.
+- `tracker.routing` defaults to `assignee`. Set it to `delegate` when using a native Linear agent
+  installed as an OAuth app with `actor=app`, because Linear delegates issues to app users instead
+  of setting them as the human assignee.
 - For path values, `~` is expanded to the home directory.
 - For env-backed path values, use `$VAR`. `workspace.root` resolves `$VAR` before path handling,
   while `codex.command` stays a shell command string and any `$VAR` expansion there happens in the

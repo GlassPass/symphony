@@ -371,6 +371,66 @@ defmodule SymphonyElixir.WorkspaceAndConfigTest do
     refute issue.assigned_to_worker
   end
 
+  test "linear client can route issues by delegate for app-user agents" do
+    write_workflow_file!(Workflow.workflow_file_path(), tracker_routing: "delegate")
+
+    raw_issue = %{
+      "id" => "issue-100",
+      "identifier" => "MT-100",
+      "title" => "Delegated agent task",
+      "state" => %{"name" => "Todo"},
+      "assignee" => %{
+        "id" => "human-1"
+      },
+      "delegate" => %{
+        "id" => "agent-1"
+      }
+    }
+
+    issue = Client.normalize_issue_for_test(raw_issue, "agent-1")
+
+    assert issue.assignee_id == "human-1"
+    assert issue.delegate_id == "agent-1"
+    assert issue.assigned_to_worker
+  end
+
+  test "linear client rejects delegate-routed issues delegated to another app user" do
+    write_workflow_file!(Workflow.workflow_file_path(), tracker_routing: "delegate")
+
+    raw_issue = %{
+      "id" => "issue-101",
+      "identifier" => "MT-101",
+      "title" => "Delegated elsewhere",
+      "state" => %{"name" => "Todo"},
+      "delegate" => %{
+        "id" => "agent-2"
+      }
+    }
+
+    issue = Client.normalize_issue_for_test(raw_issue, "agent-1")
+
+    refute issue.assigned_to_worker
+  end
+
+  test "linear client ignores delegate-routed issues without a delegate" do
+    write_workflow_file!(Workflow.workflow_file_path(), tracker_routing: "delegate")
+
+    raw_issue = %{
+      "id" => "issue-102",
+      "identifier" => "MT-102",
+      "title" => "No delegate yet",
+      "state" => %{"name" => "Todo"},
+      "assignee" => %{
+        "id" => "human-1"
+      },
+      "delegate" => nil
+    }
+
+    issue = Client.normalize_issue_for_test(raw_issue, "agent-1")
+
+    refute issue.assigned_to_worker
+  end
+
   test "linear client pagination merge helper preserves issue ordering" do
     issue_page_1 = [
       %Issue{id: "issue-1", identifier: "MT-1"},
@@ -741,6 +801,7 @@ defmodule SymphonyElixir.WorkspaceAndConfigTest do
     assert config.tracker.endpoint == "https://api.linear.app/graphql"
     assert config.tracker.api_key == nil
     assert config.tracker.project_slug == nil
+    assert config.tracker.team_key == nil
     assert config.workspace.root == Path.join(System.tmp_dir!(), "symphony_workspaces")
     assert config.worker.max_concurrent_agents_per_host == nil
     assert config.agent.max_concurrent_agents == 10

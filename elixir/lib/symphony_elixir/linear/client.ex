@@ -9,9 +9,9 @@ defmodule SymphonyElixir.Linear.Client do
   @issue_page_size 50
   @max_error_body_log_bytes 1_000
 
-  @query """
-  query SymphonyLinearPoll($projectSlug: String!, $stateNames: [String!]!, $first: Int!, $relationFirst: Int!, $after: String) {
-    issues(filter: {project: {slugId: {eq: $projectSlug}}, state: {name: {in: $stateNames}}}, first: $first, after: $after) {
+  @project_query """
+  query SymphonyLinearPollProject($scopeKey: String!, $stateNames: [String!]!, $first: Int!, $relationFirst: Int!, $after: String) {
+    issues(filter: {project: {slugId: {eq: $scopeKey}}, state: {name: {in: $stateNames}}}, first: $first, after: $after) {
       nodes {
         id
         identifier
@@ -24,6 +24,57 @@ defmodule SymphonyElixir.Linear.Client do
         branchName
         url
         assignee {
+          id
+        }
+        delegate {
+          id
+        }
+        labels {
+          nodes {
+            name
+          }
+        }
+        inverseRelations(first: $relationFirst) {
+          nodes {
+            type
+            issue {
+              id
+              identifier
+              state {
+                name
+              }
+            }
+          }
+        }
+        createdAt
+        updatedAt
+      }
+      pageInfo {
+        hasNextPage
+        endCursor
+      }
+    }
+  }
+  """
+
+  @team_query """
+  query SymphonyLinearPollTeam($scopeKey: String!, $stateNames: [String!]!, $first: Int!, $relationFirst: Int!, $after: String) {
+    issues(filter: {team: {key: {eq: $scopeKey}}, state: {name: {in: $stateNames}}}, first: $first, after: $after) {
+      nodes {
+        id
+        identifier
+        title
+        description
+        priority
+        state {
+          name
+        }
+        branchName
+        url
+        assignee {
+          id
+        }
+        delegate {
           id
         }
         labels {
@@ -71,6 +122,9 @@ defmodule SymphonyElixir.Linear.Client do
         assignee {
           id
         }
+        delegate {
+          id
+        }
         labels {
           nodes {
             name
@@ -106,18 +160,15 @@ defmodule SymphonyElixir.Linear.Client do
   @spec fetch_candidate_issues() :: {:ok, [Issue.t()]} | {:error, term()}
   def fetch_candidate_issues do
     tracker = Config.settings!().tracker
-    project_slug = tracker.project_slug
 
     cond do
       is_nil(tracker.api_key) ->
         {:error, :missing_linear_api_token}
 
-      is_nil(project_slug) ->
-        {:error, :missing_linear_project_slug}
-
       true ->
-        with {:ok, assignee_filter} <- routing_assignee_filter() do
-          do_fetch_by_states(project_slug, tracker.active_states, assignee_filter)
+        with {:ok, issue_scope} <- issue_scope(tracker),
+             {:ok, routing_filter} <- routing_filter() do
+          do_fetch_by_states(issue_scope, tracker.active_states, routing_filter)
         end
     end
   end
@@ -130,17 +181,15 @@ defmodule SymphonyElixir.Linear.Client do
       {:ok, []}
     else
       tracker = Config.settings!().tracker
-      project_slug = tracker.project_slug
 
       cond do
         is_nil(tracker.api_key) ->
           {:error, :missing_linear_api_token}
 
-        is_nil(project_slug) ->
-          {:error, :missing_linear_project_slug}
-
         true ->
-          do_fetch_by_states(project_slug, normalized_states, nil)
+          with {:ok, issue_scope} <- issue_scope(tracker) do
+            do_fetch_by_states(issue_scope, normalized_states, nil)
+          end
       end
     end
   end
@@ -154,8 +203,8 @@ defmodule SymphonyElixir.Linear.Client do
         {:ok, []}
 
       ids ->
-        with {:ok, assignee_filter} <- routing_assignee_filter() do
-          do_fetch_issue_states(ids, assignee_filter)
+        with {:ok, routing_filter} <- routing_filter() do
+          do_fetch_issue_states(ids, routing_filter)
         end
     end
   end
@@ -193,10 +242,10 @@ defmodule SymphonyElixir.Linear.Client do
   @doc false
   @spec normalize_issue_for_test(map(), String.t() | nil) :: Issue.t() | nil
   def normalize_issue_for_test(issue, assignee) when is_map(issue) do
-    assignee_filter =
+    routing_filter =
       case assignee do
         value when is_binary(value) ->
-          case build_assignee_filter(value) do
+          case build_routing_filter(value) do
             {:ok, filter} -> filter
             {:error, _reason} -> nil
           end
@@ -205,7 +254,7 @@ defmodule SymphonyElixir.Linear.Client do
           nil
       end
 
-    normalize_issue(issue, assignee_filter)
+    normalize_issue(issue, routing_filter)
   end
 
   @doc false
@@ -236,14 +285,14 @@ defmodule SymphonyElixir.Linear.Client do
     end
   end
 
-  defp do_fetch_by_states(project_slug, state_names, assignee_filter) do
-    do_fetch_by_states_page(project_slug, state_names, assignee_filter, nil, [])
+  defp do_fetch_by_states(issue_scope, state_names, assignee_filter) do
+    do_fetch_by_states_page(issue_scope, state_names, assignee_filter, nil, [])
   end
 
-  defp do_fetch_by_states_page(project_slug, state_names, assignee_filter, after_cursor, acc_issues) do
+  defp do_fetch_by_states_page(issue_scope, state_names, assignee_filter, after_cursor, acc_issues) do
     with {:ok, body} <-
-           graphql(@query, %{
-             projectSlug: project_slug,
+           graphql(query_for_issue_scope(issue_scope), %{
+             scopeKey: issue_scope.key,
              stateNames: state_names,
              first: @issue_page_size,
              relationFirst: @issue_page_size,
@@ -254,7 +303,7 @@ defmodule SymphonyElixir.Linear.Client do
 
       case next_page_cursor(page_info) do
         {:ok, next_cursor} ->
-          do_fetch_by_states_page(project_slug, state_names, assignee_filter, next_cursor, updated_acc)
+          do_fetch_by_states_page(issue_scope, state_names, assignee_filter, next_cursor, updated_acc)
 
         :done ->
           {:ok, finalize_paginated_issues(updated_acc)}
@@ -330,6 +379,25 @@ defmodule SymphonyElixir.Linear.Client do
     }
     |> maybe_put_operation_name(operation_name)
   end
+
+  defp issue_scope(tracker) do
+    cond do
+      present_string?(Map.get(tracker, :team_key)) ->
+        {:ok, %{kind: :team, key: String.trim(tracker.team_key)}}
+
+      present_string?(Map.get(tracker, :project_slug)) ->
+        {:ok, %{kind: :project, key: String.trim(tracker.project_slug)}}
+
+      true ->
+        {:error, :missing_linear_issue_scope}
+    end
+  end
+
+  defp present_string?(value) when is_binary(value), do: String.trim(value) != ""
+  defp present_string?(_value), do: false
+
+  defp query_for_issue_scope(%{kind: :team}), do: @team_query
+  defp query_for_issue_scope(%{kind: :project}), do: @project_query
 
   defp maybe_put_operation_name(payload, operation_name) when is_binary(operation_name) do
     trimmed = String.trim(operation_name)
@@ -445,8 +513,9 @@ defmodule SymphonyElixir.Linear.Client do
   defp next_page_cursor(%{has_next_page: true}), do: {:error, :linear_missing_end_cursor}
   defp next_page_cursor(_), do: :done
 
-  defp normalize_issue(issue, assignee_filter) when is_map(issue) do
+  defp normalize_issue(issue, routing_filter) when is_map(issue) do
     assignee = issue["assignee"]
+    delegate = issue["delegate"]
 
     %Issue{
       id: issue["id"],
@@ -457,47 +526,54 @@ defmodule SymphonyElixir.Linear.Client do
       state: get_in(issue, ["state", "name"]),
       branch_name: issue["branchName"],
       url: issue["url"],
-      assignee_id: assignee_field(assignee, "id"),
+      assignee_id: user_field(assignee, "id"),
+      delegate_id: user_field(delegate, "id"),
       blocked_by: extract_blockers(issue),
       labels: extract_labels(issue),
-      assigned_to_worker: assigned_to_worker?(assignee, assignee_filter),
+      assigned_to_worker: assigned_to_worker?(issue, routing_filter),
       created_at: parse_datetime(issue["createdAt"]),
       updated_at: parse_datetime(issue["updatedAt"])
     }
   end
 
-  defp normalize_issue(_issue, _assignee_filter), do: nil
+  defp normalize_issue(_issue, _routing_filter), do: nil
 
-  defp assignee_field(%{} = assignee, field) when is_binary(field), do: assignee[field]
-  defp assignee_field(_assignee, _field), do: nil
+  defp user_field(%{} = user, field) when is_binary(field), do: user[field]
+  defp user_field(_user, _field), do: nil
 
-  defp assigned_to_worker?(_assignee, nil), do: true
+  defp assigned_to_worker?(_issue, nil), do: true
 
-  defp assigned_to_worker?(%{} = assignee, %{match_values: match_values})
+  defp assigned_to_worker?(%{} = issue, %{field: field, match_values: match_values})
        when is_struct(match_values, MapSet) do
-    assignee
-    |> assignee_id()
+    issue
+    |> routing_user(field)
+    |> user_id()
     |> then(fn
       nil -> false
-      assignee_id -> MapSet.member?(match_values, assignee_id)
+      user_id -> MapSet.member?(match_values, user_id)
     end)
   end
 
-  defp assigned_to_worker?(_assignee, _assignee_filter), do: false
+  defp assigned_to_worker?(_issue, _routing_filter), do: false
 
-  defp assignee_id(%{} = assignee), do: normalize_assignee_match_value(assignee["id"])
+  defp routing_user(issue, :delegate), do: issue["delegate"]
+  defp routing_user(issue, :assignee), do: issue["assignee"]
+  defp routing_user(_issue, _field), do: nil
 
-  defp routing_assignee_filter do
+  defp user_id(%{} = user), do: normalize_assignee_match_value(user["id"])
+  defp user_id(_user), do: nil
+
+  defp routing_filter do
     case Config.settings!().tracker.assignee do
       nil ->
         {:ok, nil}
 
       assignee ->
-        build_assignee_filter(assignee)
+        build_routing_filter(assignee)
     end
   end
 
-  defp build_assignee_filter(assignee) when is_binary(assignee) do
+  defp build_routing_filter(assignee) when is_binary(assignee) do
     case normalize_assignee_match_value(assignee) do
       nil ->
         {:ok, nil}
@@ -506,19 +582,19 @@ defmodule SymphonyElixir.Linear.Client do
         resolve_viewer_assignee_filter()
 
       normalized ->
-        {:ok, %{configured_assignee: assignee, match_values: MapSet.new([normalized])}}
+        {:ok, %{configured_assignee: assignee, field: routing_field(), match_values: MapSet.new([normalized])}}
     end
   end
 
   defp resolve_viewer_assignee_filter do
     case graphql(@viewer_query, %{}) do
       {:ok, %{"data" => %{"viewer" => viewer}}} when is_map(viewer) ->
-        case assignee_id(viewer) do
+        case user_id(viewer) do
           nil ->
             {:error, :missing_linear_viewer_identity}
 
           viewer_id ->
-            {:ok, %{configured_assignee: "me", match_values: MapSet.new([viewer_id])}}
+            {:ok, %{configured_assignee: "me", field: routing_field(), match_values: MapSet.new([viewer_id])}}
         end
 
       {:ok, _body} ->
@@ -537,6 +613,13 @@ defmodule SymphonyElixir.Linear.Client do
   end
 
   defp normalize_assignee_match_value(_value), do: nil
+
+  defp routing_field do
+    case Config.settings!().tracker.routing do
+      "delegate" -> :delegate
+      _ -> :assignee
+    end
+  end
 
   defp extract_labels(%{"labels" => %{"nodes" => labels}}) when is_list(labels) do
     labels
