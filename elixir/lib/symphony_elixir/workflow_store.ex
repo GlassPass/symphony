@@ -13,7 +13,7 @@ defmodule SymphonyElixir.WorkflowStore do
   defmodule State do
     @moduledoc false
 
-    defstruct [:path, :stamp, :workflow]
+    defstruct [:path, :stamp, :workflow, :reload_error]
   end
 
   @spec start_link(keyword()) :: GenServer.on_start()
@@ -29,6 +29,20 @@ defmodule SymphonyElixir.WorkflowStore do
 
       _ ->
         Workflow.load()
+    end
+  end
+
+  @spec status() :: {:ok, %{workflow: Workflow.loaded_workflow(), reload_error: term() | nil}} | {:error, term()}
+  def status do
+    case Process.whereis(__MODULE__) do
+      pid when is_pid(pid) ->
+        GenServer.call(__MODULE__, :status)
+
+      _ ->
+        case Workflow.load() do
+          {:ok, workflow} -> {:ok, %{workflow: workflow, reload_error: nil}}
+          {:error, reason} -> {:error, reason}
+        end
     end
   end
 
@@ -67,6 +81,19 @@ defmodule SymphonyElixir.WorkflowStore do
       {:error, _reason, new_state} ->
         {:reply, {:ok, new_state.workflow}, new_state}
     end
+  end
+
+  def handle_call(:status, _from, %State{} = state) do
+    {reply, new_state} =
+      case reload_state(state) do
+        {:ok, new_state} ->
+          {{:ok, %{workflow: new_state.workflow, reload_error: nil}}, new_state}
+
+        {:error, _reason, new_state} ->
+          {{:ok, %{workflow: new_state.workflow, reload_error: new_state.reload_error}}, new_state}
+      end
+
+    {:reply, reply, new_state}
   end
 
   def handle_call(:force_reload, _from, %State{} = state) do
@@ -110,7 +137,7 @@ defmodule SymphonyElixir.WorkflowStore do
 
       {:error, reason} ->
         log_reload_error(path, reason)
-        {:error, reason, state}
+        {:error, reason, %{state | reload_error: reason}}
     end
   end
 
@@ -124,14 +151,14 @@ defmodule SymphonyElixir.WorkflowStore do
 
       {:error, reason} ->
         log_reload_error(path, reason)
-        {:error, reason, state}
+        {:error, reason, %{state | reload_error: reason}}
     end
   end
 
   defp load_state(path) do
     with {:ok, workflow} <- Workflow.load(path),
          {:ok, stamp} <- current_stamp(path) do
-      {:ok, %State{path: path, stamp: stamp, workflow: workflow}}
+      {:ok, %State{path: path, stamp: stamp, workflow: workflow, reload_error: nil}}
     else
       {:error, reason} ->
         {:error, reason}

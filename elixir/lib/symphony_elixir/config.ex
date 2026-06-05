@@ -41,9 +41,12 @@ defmodule SymphonyElixir.Config do
 
   @spec settings() :: {:ok, Schema.t()} | {:error, term()}
   def settings do
-    case Workflow.current() do
-      {:ok, %{config: config}} when is_map(config) ->
+    case Workflow.current_status() do
+      {:ok, %{workflow: %{config: config}, reload_error: nil}} when is_map(config) ->
         Schema.parse(config)
+
+      {:ok, %{reload_error: reason}} ->
+        {:error, reason}
 
       {:error, reason} ->
         {:error, reason}
@@ -105,14 +108,45 @@ defmodule SymphonyElixir.Config do
   def server_port do
     case Application.get_env(:symphony_elixir, :server_port_override) do
       port when is_integer(port) and port >= 0 -> port
-      _ -> settings!().server.port
+      _ -> server_port_from_settings()
+    end
+  end
+
+  @spec server_host() :: String.t()
+  def server_host do
+    case settings() do
+      {:ok, settings} -> settings.server.host || "127.0.0.1"
+      {:error, _reason} -> "127.0.0.1"
     end
   end
 
   @spec validate!() :: :ok | {:error, term()}
   def validate! do
     with {:ok, settings} <- settings() do
-      validate_semantics(settings)
+      validate(settings)
+    end
+  end
+
+  @spec validate(Schema.t()) :: :ok | {:error, term()}
+  def validate(%Schema{} = settings), do: validate_semantics(settings)
+
+  @spec format_config_error(term()) :: String.t()
+  def format_config_error(reason) do
+    case reason do
+      {:invalid_workflow_config, message} ->
+        "Invalid WORKFLOW.md config: #{message}"
+
+      {:missing_workflow_file, path, raw_reason} ->
+        "Missing WORKFLOW.md at #{path}: #{inspect(raw_reason)}"
+
+      {:workflow_parse_error, raw_reason} ->
+        "Failed to parse WORKFLOW.md: #{inspect(raw_reason)}"
+
+      :workflow_front_matter_not_a_map ->
+        "Failed to parse WORKFLOW.md: workflow front matter must decode to a map"
+
+      other ->
+        "Invalid WORKFLOW.md config: #{inspect(other)}"
     end
   end
 
@@ -220,22 +254,10 @@ defmodule SymphonyElixir.Config do
 
   defp validate_droid_model(_model), do: {:error, :missing_droid_model}
 
-  defp format_config_error(reason) do
-    case reason do
-      {:invalid_workflow_config, message} ->
-        "Invalid WORKFLOW.md config: #{message}"
-
-      {:missing_workflow_file, path, raw_reason} ->
-        "Missing WORKFLOW.md at #{path}: #{inspect(raw_reason)}"
-
-      {:workflow_parse_error, raw_reason} ->
-        "Failed to parse WORKFLOW.md: #{inspect(raw_reason)}"
-
-      :workflow_front_matter_not_a_map ->
-        "Failed to parse WORKFLOW.md: workflow front matter must decode to a map"
-
-      other ->
-        "Invalid WORKFLOW.md config: #{inspect(other)}"
+  defp server_port_from_settings do
+    case settings() do
+      {:ok, settings} -> settings.server.port
+      {:error, _reason} -> nil
     end
   end
 end

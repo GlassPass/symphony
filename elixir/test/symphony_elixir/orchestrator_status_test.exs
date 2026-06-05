@@ -882,6 +882,194 @@ defmodule SymphonyElixir.OrchestratorStatusTest do
     assert snapshot.runtime.worker_ssh_hosts == ["gp-agent@localhost"]
   end
 
+  test "invalid runtime config keeps snapshots available and blocks poll dispatch" do
+    Application.put_env(:symphony_elixir, :memory_tracker_issues, [])
+
+    write_workflow_file!(Workflow.workflow_file_path(),
+      tracker_kind: "memory",
+      runtime_adapter: "droid",
+      worker_ssh_hosts: ["gp-agent@localhost"],
+      poll_interval_ms: 60_000
+    )
+
+    orchestrator_name = Module.concat(__MODULE__, :RuntimeConfigErrorOrchestrator)
+    {:ok, pid} = Orchestrator.start_link(name: orchestrator_name)
+
+    on_exit(fn ->
+      if Process.alive?(pid) do
+        Process.exit(pid, :normal)
+      end
+    end)
+
+    assert %{runtime: %{runtime_adapter: "droid", configuration_error: nil}} =
+             Orchestrator.snapshot(orchestrator_name, 5_000)
+
+    write_workflow_file!(Workflow.workflow_file_path(),
+      tracker_kind: "memory",
+      runtime_adapter: "unsupported-runtime",
+      worker_ssh_hosts: ["gp-agent@localhost"],
+      poll_interval_ms: 60_000
+    )
+
+    Application.put_env(:symphony_elixir, :memory_tracker_issues, [
+      %Issue{
+        id: "issue-runtime-config-error",
+        identifier: "MT-CONFIG",
+        title: "Invalid runtime config should not dispatch",
+        state: "In Progress",
+        assigned_to_worker: true
+      }
+    ])
+
+    assert %{queued: true, operations: ["poll", "reconcile"]} =
+             Orchestrator.request_refresh(orchestrator_name)
+
+    send(pid, :run_poll_cycle)
+
+    snapshot =
+      wait_for_snapshot(
+        pid,
+        fn
+          %{
+            runtime: %{configuration_error: %{type: :configuration_error}},
+            polling: %{last_error: %{type: :configuration_error}}
+          } ->
+            true
+
+          _ ->
+            false
+        end,
+        500
+      )
+
+    assert snapshot.running == []
+    assert snapshot.retrying == []
+    assert snapshot.runtime.runtime_adapter == "droid"
+    assert snapshot.runtime.worker_ssh_hosts == ["gp-agent@localhost"]
+    assert snapshot.runtime.configuration_error.message =~ "runtime.adapter"
+    assert snapshot.polling.last_error.message =~ "runtime.adapter"
+
+    api_payload = SymphonyElixirWeb.Presenter.state_payload(orchestrator_name, 5_000)
+    assert api_payload.counts.running == 0
+    assert api_payload.runtime.configuration_error.type == :configuration_error
+    assert api_payload.runtime.runtime_adapter == "droid"
+
+    File.write!(Workflow.workflow_file_path(), "---\nruntime: [\n---\nMalformed runtime config\n")
+    assert {:error, _reason} = WorkflowStore.force_reload()
+    send(pid, :run_poll_cycle)
+
+    malformed_snapshot =
+      wait_for_snapshot(
+        pid,
+        fn
+          %{
+            runtime: %{configuration_error: %{message: "Failed to parse WORKFLOW.md: " <> _}},
+            polling: %{last_error: %{message: "{:workflow_parse_error" <> _}}
+          } ->
+            true
+
+          _ ->
+            false
+        end,
+        500
+      )
+
+    assert malformed_snapshot.running == []
+    assert malformed_snapshot.runtime.runtime_adapter == "droid"
+  end
+
+  test "retry processing observes invalid runtime config without spawning a runtime" do
+    Application.put_env(:symphony_elixir, :memory_tracker_issues, [
+      %Issue{
+        id: "issue-runtime-retry-config-error",
+        identifier: "MT-RETRY-CONFIG",
+        title: "Retry should stop at config validation",
+        state: "In Progress",
+        assigned_to_worker: true
+      }
+    ])
+
+    write_workflow_file!(Workflow.workflow_file_path(),
+      tracker_kind: "memory",
+      runtime_adapter: "codex",
+      poll_interval_ms: 60_000
+    )
+
+    orchestrator_name = Module.concat(__MODULE__, :RuntimeConfigRetryOrchestrator)
+    {:ok, pid} = Orchestrator.start_link(name: orchestrator_name)
+
+    on_exit(fn ->
+      if Process.alive?(pid) do
+        Process.exit(pid, :normal)
+      end
+    end)
+
+    retry_token = make_ref()
+    initial_state = :sys.get_state(pid)
+
+    :sys.replace_state(pid, fn _state ->
+      %{
+        initial_state
+        | running: %{},
+          claimed: MapSet.new(["issue-runtime-retry-config-error"]),
+          retry_attempts: %{
+            "issue-runtime-retry-config-error" => %{
+              attempt: 1,
+              timer_ref: nil,
+              retry_token: retry_token,
+              due_at_ms: System.monotonic_time(:millisecond),
+              identifier: "MT-RETRY-CONFIG",
+              error: "previous runtime failure",
+              runtime_adapter: "codex",
+              phase: "implementation",
+              worker_host: nil,
+              workspace_path: nil,
+              routing: nil,
+              failure_reason: nil,
+              timeout_reason: nil,
+              status: "failed"
+            }
+          }
+      }
+    end)
+
+    write_workflow_file!(Workflow.workflow_file_path(),
+      tracker_kind: "memory",
+      runtime_adapter: "not-a-real-runtime",
+      poll_interval_ms: 60_000
+    )
+
+    send(pid, {:retry_issue, "issue-runtime-retry-config-error", retry_token})
+
+    snapshot =
+      wait_for_snapshot(
+        pid,
+        fn
+          %{retrying: [%{error: "configuration error: " <> _}], runtime: %{configuration_error: %{}}} ->
+            true
+
+          _ ->
+            false
+        end,
+        500
+      )
+
+    assert snapshot.running == []
+
+    assert [
+             %{
+               attempt: 2,
+               identifier: "MT-RETRY-CONFIG",
+               runtime_adapter: "codex",
+               status: "failed",
+               failure_reason: "configuration error: " <> _
+             }
+           ] = snapshot.retrying
+
+    assert snapshot.runtime.runtime_adapter == "codex"
+    assert snapshot.runtime.configuration_error.message =~ "runtime.adapter"
+  end
+
   test "orchestrator triggers an immediate poll cycle shortly after startup" do
     write_workflow_file!(Workflow.workflow_file_path(),
       tracker_api_token: nil,

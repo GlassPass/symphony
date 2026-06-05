@@ -44,6 +44,20 @@ defmodule SymphonyElixir.Workflow do
     end
   end
 
+  @spec current_status() :: {:ok, %{workflow: loaded_workflow(), reload_error: term() | nil}} | {:error, term()}
+  def current_status do
+    case Process.whereis(WorkflowStore) do
+      pid when is_pid(pid) ->
+        WorkflowStore.status()
+
+      _ ->
+        case load() do
+          {:ok, workflow} -> {:ok, %{workflow: workflow, reload_error: nil}}
+          {:error, reason} -> {:error, reason}
+        end
+    end
+  end
+
   @spec load() :: {:ok, loaded_workflow()} | {:error, term()}
   def load do
     load(workflow_file_path())

@@ -8,10 +8,14 @@ defmodule SymphonyElixir.Orchestrator do
   import Bitwise, only: [<<<: 2]
 
   alias SymphonyElixir.{AgentRunner, Config, StatusDashboard, Tracker, Workflow, Workspace}
+  alias SymphonyElixir.Config.Schema
   alias SymphonyElixir.Linear.Issue
 
   @continuation_retry_delay_ms 1_000
   @failure_retry_base_ms 10_000
+  @default_poll_interval_ms 30_000
+  @default_max_concurrent_agents 10
+  @default_max_retry_backoff_ms 300_000
   # Slightly above the dashboard render interval so "checking now…" can render.
   @poll_transition_render_delay_ms 20
   @phase_by_state %{
@@ -46,6 +50,9 @@ defmodule SymphonyElixir.Orchestrator do
       :last_poll_success_at,
       :last_poll_error,
       :last_poll_error_at,
+      :config,
+      :configuration_error,
+      :configuration_error_at,
       running: %{},
       completed: MapSet.new(),
       claimed: MapSet.new(),
@@ -64,20 +71,23 @@ defmodule SymphonyElixir.Orchestrator do
   @impl true
   def init(_opts) do
     now_ms = System.monotonic_time(:millisecond)
-    config = Config.settings!()
+    {config, configuration_error, configuration_error_at} = load_config_snapshot()
 
     state = %State{
-      poll_interval_ms: config.polling.interval_ms,
-      max_concurrent_agents: config.agent.max_concurrent_agents,
+      poll_interval_ms: config_poll_interval_ms(config),
+      max_concurrent_agents: config_max_concurrent_agents(config),
       next_poll_due_at_ms: now_ms,
       poll_check_in_progress: false,
       tick_timer_ref: nil,
       tick_token: nil,
+      config: config,
+      configuration_error: configuration_error,
+      configuration_error_at: configuration_error_at,
       codex_totals: @empty_codex_totals,
       codex_rate_limits: nil
     }
 
-    run_terminal_workspace_cleanup()
+    run_terminal_workspace_cleanup(config)
     state = schedule_tick(state, 0)
 
     {:ok, state}
@@ -186,6 +196,8 @@ defmodule SymphonyElixir.Orchestrator do
   def handle_info({:codex_worker_update, _issue_id, _update}, state), do: {:noreply, state}
 
   def handle_info({:retry_issue, issue_id, retry_token}, state) do
+    state = refresh_runtime_config(state)
+
     result =
       case pop_retry_attempt_state(state, issue_id, retry_token) do
         {:ok, attempt, metadata, state} -> handle_retry_issue(state, issue_id, attempt, metadata)
@@ -223,7 +235,7 @@ defmodule SymphonyElixir.Orchestrator do
     |> schedule_issue_retry(
       issue_id,
       1,
-      retry_metadata_from_running(running_entry, %{delay_type: :continuation})
+      retry_metadata_from_running(running_entry, %{delay_type: :continuation}, state.config)
     )
   end
 
@@ -236,17 +248,30 @@ defmodule SymphonyElixir.Orchestrator do
       state,
       issue_id,
       next_retry_attempt_from_running(running_entry),
-      retry_metadata_from_running(running_entry, %{
-        error: error,
-        failure_reason: Map.get(running_entry, :failure_reason) || error
-      })
+      retry_metadata_from_running(
+        running_entry,
+        %{
+          error: error,
+          failure_reason: Map.get(running_entry, :failure_reason) || error
+        },
+        state.config
+      )
     )
   end
 
   defp maybe_dispatch(%State{} = state) do
+    if configuration_error?(state) do
+      log_poll_error(state.configuration_error)
+      record_poll_error(state, state.configuration_error)
+    else
+      do_maybe_dispatch(state)
+    end
+  end
+
+  defp do_maybe_dispatch(%State{} = state) do
     state = reconcile_running_issues(state)
 
-    with :ok <- Config.validate!(),
+    with :ok <- validate_state_config(state),
          {:ok, issues} <- Tracker.fetch_candidate_issues() do
       state = record_poll_success(state)
 
@@ -277,6 +302,9 @@ defmodule SymphonyElixir.Orchestrator do
   defp log_poll_error(:missing_tracker_kind), do: Logger.error("Tracker kind missing in WORKFLOW.md")
 
   defp log_poll_error(:missing_runtime_adapter), do: Logger.error("Runtime adapter missing in WORKFLOW.md")
+
+  defp log_poll_error(:missing_valid_workflow_config),
+    do: Logger.error("No valid WORKFLOW.md config has been loaded")
 
   defp log_poll_error({:unsupported_tracker_kind, kind}) do
     Logger.error("Unsupported tracker kind in WORKFLOW.md: #{inspect(kind)}")
@@ -312,9 +340,58 @@ defmodule SymphonyElixir.Orchestrator do
     %{state | last_poll_error: reason, last_poll_error_at: DateTime.utc_now()}
   end
 
+  defp load_config_snapshot do
+    case Config.settings() do
+      {:ok, config} ->
+        {config, nil, nil}
+
+      {:error, reason} ->
+        Logger.error("Workflow configuration is invalid at orchestrator startup: #{Config.format_config_error(reason)}")
+        {nil, reason, DateTime.utc_now()}
+    end
+  end
+
+  defp validate_state_config(%State{config: nil, configuration_error: reason}) when not is_nil(reason),
+    do: {:error, reason}
+
+  defp validate_state_config(%State{config: nil}), do: {:error, :missing_valid_workflow_config}
+  defp validate_state_config(%State{config: config}), do: Config.validate(config)
+
+  defp configuration_error?(%State{configuration_error: nil}), do: false
+  defp configuration_error?(%State{}), do: true
+
+  defp configuration_error_at(%State{configuration_error: existing_reason, configuration_error_at: at}, reason)
+       when existing_reason == reason and not is_nil(at),
+       do: at
+
+  defp configuration_error_at(_state, _reason), do: DateTime.utc_now()
+
+  defp configuration_error_retry_metadata(reason) do
+    message = "configuration error: #{Config.format_config_error(reason)}"
+
+    %{
+      error: message,
+      failure_reason: message,
+      timeout_reason: nil,
+      status: "failed"
+    }
+  end
+
+  defp configuration_error_payload(%State{configuration_error: nil}), do: nil
+
+  defp configuration_error_payload(%State{configuration_error: reason, configuration_error_at: at}) do
+    %{
+      type: :configuration_error,
+      message: Config.format_config_error(reason),
+      reason: inspect(reason),
+      at: at
+    }
+  end
+
   defp reconcile_running_issues(%State{} = state) do
     state = reconcile_stalled_running_issues(state)
     running_ids = Map.keys(state.running)
+    config = state.config
 
     if running_ids == [] do
       state
@@ -324,8 +401,8 @@ defmodule SymphonyElixir.Orchestrator do
           issues
           |> reconcile_running_issue_states(
             state,
-            active_state_set(),
-            terminal_state_set()
+            active_state_set(config),
+            terminal_state_set(config)
           )
           |> reconcile_missing_running_issue_ids(running_ids, issues)
 
@@ -340,7 +417,7 @@ defmodule SymphonyElixir.Orchestrator do
   @doc false
   @spec reconcile_issue_states_for_test([Issue.t()], term()) :: term()
   def reconcile_issue_states_for_test(issues, %State{} = state) when is_list(issues) do
-    reconcile_running_issue_states(issues, state, active_state_set(), terminal_state_set())
+    reconcile_running_issue_states(issues, state, active_state_set(state.config), terminal_state_set(state.config))
   end
 
   def reconcile_issue_states_for_test(issues, state) when is_list(issues) do
@@ -350,7 +427,7 @@ defmodule SymphonyElixir.Orchestrator do
   @doc false
   @spec should_dispatch_issue_for_test(Issue.t(), term()) :: boolean()
   def should_dispatch_issue_for_test(%Issue{} = issue, %State{} = state) do
-    should_dispatch_issue?(issue, state, active_state_set(), terminal_state_set())
+    should_dispatch_issue?(issue, state, active_state_set(state.config), terminal_state_set(state.config))
   end
 
   @doc false
@@ -486,7 +563,7 @@ defmodule SymphonyElixir.Orchestrator do
   end
 
   defp reconcile_stalled_running_issues(%State{} = state) do
-    timeout_ms = Config.runtime_stall_timeout_ms()
+    timeout_ms = config_runtime_stall_timeout_ms(state.config)
 
     cond do
       timeout_ms <= 0 ->
@@ -528,7 +605,7 @@ defmodule SymphonyElixir.Orchestrator do
         duration_ms: elapsed_ms,
         session_id: Map.get(running_entry, :session_id),
         phase: Map.get(running_entry, :phase) || runtime_phase_for_issue(Map.get(running_entry, :issue)),
-        routing: Map.get(running_entry, :routing) || issue_routing_payload(Map.get(running_entry, :issue), Config.settings!()),
+        routing: Map.get(running_entry, :routing) || issue_routing_payload(Map.get(running_entry, :issue), state.config),
         failure_reason: Map.get(running_entry, :failure_reason),
         timeout_reason: Map.get(running_entry, :timeout_reason) || "stalled for #{elapsed_ms}ms without runtime activity"
       })
@@ -613,19 +690,19 @@ defmodule SymphonyElixir.Orchestrator do
       !MapSet.member?(claimed, issue.id) and
       !Map.has_key?(running, issue.id) and
       available_slots(state) > 0 and
-      state_slots_available?(issue, running) and
+      state_slots_available?(issue, state) and
       worker_slots_available?(state)
   end
 
   defp should_dispatch_issue?(_issue, _state, _active_states, _terminal_states), do: false
 
-  defp state_slots_available?(%Issue{state: issue_state}, running) when is_map(running) do
-    limit = Config.max_concurrent_agents_for_state(issue_state)
+  defp state_slots_available?(%Issue{state: issue_state}, %State{running: running, config: config}) when is_map(running) do
+    limit = config_max_concurrent_agents_for_state(config, issue_state)
     used = running_issue_count_for_state(running, issue_state)
     limit > used
   end
 
-  defp state_slots_available?(_issue, _running), do: false
+  defp state_slots_available?(_issue, _state), do: false
 
   defp running_issue_count_for_state(running, issue_state) when is_map(running) do
     normalized_state = normalize_issue_state(issue_state)
@@ -695,21 +772,33 @@ defmodule SymphonyElixir.Orchestrator do
   end
 
   defp terminal_state_set do
-    Config.settings!().tracker.terminal_states
+    terminal_state_set(nil)
+  end
+
+  defp terminal_state_set(config) do
+    settings = config || Config.settings!()
+
+    settings.tracker.terminal_states
     |> Enum.map(&normalize_issue_state/1)
     |> Enum.filter(&(&1 != ""))
     |> MapSet.new()
   end
 
   defp active_state_set do
-    Config.settings!().tracker.active_states
+    active_state_set(nil)
+  end
+
+  defp active_state_set(config) do
+    settings = config || Config.settings!()
+
+    settings.tracker.active_states
     |> Enum.map(&normalize_issue_state/1)
     |> Enum.filter(&(&1 != ""))
     |> MapSet.new()
   end
 
   defp dispatch_issue(%State{} = state, issue, attempt \\ nil, preferred_worker_host \\ nil) do
-    case revalidate_issue_for_dispatch(issue, &Tracker.fetch_issue_states_by_ids/1, terminal_state_set()) do
+    case revalidate_issue_for_dispatch(issue, &Tracker.fetch_issue_states_by_ids/1, terminal_state_set(state.config)) do
       {:ok, %Issue{} = refreshed_issue} ->
         do_dispatch_issue(state, refreshed_issue, attempt, preferred_worker_host)
 
@@ -758,7 +847,7 @@ defmodule SymphonyElixir.Orchestrator do
             issue: issue,
             worker_host: worker_host,
             workspace_path: nil,
-            runtime_adapter: Config.runtime_adapter(),
+            runtime_adapter: config_runtime_adapter(state.config),
             phase: runtime_phase_for_issue(issue),
             status: "queued",
             session_id: nil,
@@ -802,9 +891,9 @@ defmodule SymphonyElixir.Orchestrator do
           identifier: issue.identifier,
           error: "failed to spawn agent: #{inspect(reason)}",
           worker_host: worker_host,
-          runtime_adapter: Config.runtime_adapter(),
+          runtime_adapter: config_runtime_adapter(state.config),
           phase: runtime_phase_for_issue(issue),
-          routing: issue_routing_payload(issue, Config.settings!()),
+          routing: issue_routing_payload(issue, state.config),
           failure_reason: "failed to spawn agent: #{inspect(reason)}",
           timeout_reason: nil
         })
@@ -843,7 +932,7 @@ defmodule SymphonyElixir.Orchestrator do
        when is_binary(issue_id) and is_map(metadata) do
     previous_retry = Map.get(state.retry_attempts, issue_id, %{attempt: 0})
     next_attempt = if is_integer(attempt), do: attempt, else: previous_retry.attempt + 1
-    delay_ms = retry_delay(next_attempt, metadata)
+    delay_ms = retry_delay(next_attempt, metadata, state.config)
     old_timer = Map.get(previous_retry, :timer_ref)
     retry_token = make_ref()
     due_at_ms = System.monotonic_time(:millisecond) + delay_ms
@@ -851,7 +940,7 @@ defmodule SymphonyElixir.Orchestrator do
     error = pick_retry_error(previous_retry, metadata)
     worker_host = pick_retry_worker_host(previous_retry, metadata)
     workspace_path = pick_retry_workspace_path(previous_retry, metadata)
-    runtime_adapter = pick_retry_runtime_adapter(previous_retry, metadata)
+    runtime_adapter = pick_retry_runtime_adapter(previous_retry, metadata, state.config)
     model_id = pick_retry_metadata(previous_retry, metadata, :model_id)
     log_path = pick_retry_metadata(previous_retry, metadata, :log_path)
     exit_code = pick_retry_metadata(previous_retry, metadata, :exit_code)
@@ -929,6 +1018,24 @@ defmodule SymphonyElixir.Orchestrator do
   end
 
   defp handle_retry_issue(%State{} = state, issue_id, attempt, metadata) do
+    if configuration_error?(state) do
+      Logger.warning(
+        "Skipping retry dispatch for issue_id=#{issue_id} issue_identifier=#{metadata[:identifier] || issue_id}; workflow configuration is invalid: #{Config.format_config_error(state.configuration_error)}"
+      )
+
+      {:noreply,
+       schedule_issue_retry(
+         record_poll_error(state, state.configuration_error),
+         issue_id,
+         attempt + 1,
+         Map.merge(metadata, configuration_error_retry_metadata(state.configuration_error))
+       )}
+    else
+      do_handle_retry_issue(state, issue_id, attempt, metadata)
+    end
+  end
+
+  defp do_handle_retry_issue(%State{} = state, issue_id, attempt, metadata) do
     case Tracker.fetch_candidate_issues() do
       {:ok, issues} ->
         issues
@@ -949,7 +1056,7 @@ defmodule SymphonyElixir.Orchestrator do
   end
 
   defp handle_retry_issue_lookup(%Issue{} = issue, state, issue_id, attempt, metadata) do
-    terminal_states = terminal_state_set()
+    terminal_states = terminal_state_set(state.config)
 
     cond do
       terminal_issue_state?(issue.state, terminal_states) ->
@@ -981,8 +1088,10 @@ defmodule SymphonyElixir.Orchestrator do
 
   defp cleanup_issue_workspace(_identifier, _worker_host), do: :ok
 
-  defp run_terminal_workspace_cleanup do
-    case Tracker.fetch_issues_by_states(Config.settings!().tracker.terminal_states) do
+  defp run_terminal_workspace_cleanup(nil), do: :ok
+
+  defp run_terminal_workspace_cleanup(config) do
+    case Tracker.fetch_issues_by_states(config.tracker.terminal_states) do
       {:ok, issues} ->
         issues
         |> Enum.each(fn
@@ -1003,7 +1112,7 @@ defmodule SymphonyElixir.Orchestrator do
   end
 
   defp handle_active_retry(state, issue, attempt, metadata) do
-    if retry_candidate_issue?(issue, terminal_state_set()) and
+    if retry_candidate_issue?(issue, terminal_state_set(state.config)) and
          dispatch_slots_available?(issue, state) and
          worker_slots_available?(state, metadata[:worker_host]) do
       {:noreply, dispatch_issue(state, issue, attempt, metadata[:worker_host])}
@@ -1027,17 +1136,18 @@ defmodule SymphonyElixir.Orchestrator do
     %{state | claimed: MapSet.delete(state.claimed, issue_id)}
   end
 
-  defp retry_delay(attempt, metadata) when is_integer(attempt) and attempt > 0 and is_map(metadata) do
+  defp retry_delay(attempt, metadata, config)
+       when is_integer(attempt) and attempt > 0 and is_map(metadata) do
     if metadata[:delay_type] == :continuation and attempt == 1 do
       @continuation_retry_delay_ms
     else
-      failure_retry_delay(attempt)
+      failure_retry_delay(attempt, config)
     end
   end
 
-  defp failure_retry_delay(attempt) do
+  defp failure_retry_delay(attempt, config) do
     max_delay_power = min(attempt - 1, 10)
-    min(@failure_retry_base_ms * (1 <<< max_delay_power), Config.settings!().agent.max_retry_backoff_ms)
+    min(@failure_retry_base_ms * (1 <<< max_delay_power), config_max_retry_backoff_ms(config))
   end
 
   defp normalize_retry_attempt(attempt) when is_integer(attempt) and attempt > 0, do: attempt
@@ -1050,7 +1160,7 @@ defmodule SymphonyElixir.Orchestrator do
     end
   end
 
-  defp retry_metadata_from_running(running_entry, overrides) do
+  defp retry_metadata_from_running(running_entry, overrides, config) do
     Map.merge(
       %{
         identifier: running_entry.identifier,
@@ -1063,7 +1173,7 @@ defmodule SymphonyElixir.Orchestrator do
         duration_ms: Map.get(running_entry, :duration_ms),
         session_id: Map.get(running_entry, :session_id),
         phase: Map.get(running_entry, :phase) || runtime_phase_for_issue(Map.get(running_entry, :issue)),
-        routing: Map.get(running_entry, :routing) || issue_routing_payload(Map.get(running_entry, :issue), Config.settings!()),
+        routing: Map.get(running_entry, :routing) || issue_routing_payload(Map.get(running_entry, :issue), config),
         failure_reason: Map.get(running_entry, :failure_reason),
         timeout_reason: Map.get(running_entry, :timeout_reason)
       },
@@ -1087,8 +1197,8 @@ defmodule SymphonyElixir.Orchestrator do
     metadata[:workspace_path] || Map.get(previous_retry, :workspace_path)
   end
 
-  defp pick_retry_runtime_adapter(previous_retry, metadata) do
-    metadata[:runtime_adapter] || Map.get(previous_retry, :runtime_adapter) || Config.runtime_adapter()
+  defp pick_retry_runtime_adapter(previous_retry, metadata, config) do
+    metadata[:runtime_adapter] || Map.get(previous_retry, :runtime_adapter) || config_runtime_adapter(config)
   end
 
   defp pick_retry_metadata(previous_retry, metadata, key) do
@@ -1123,7 +1233,7 @@ defmodule SymphonyElixir.Orchestrator do
   end
 
   defp select_worker_host(%State{} = state, preferred_worker_host) do
-    case Config.settings!().worker.ssh_hosts do
+    case config_worker_ssh_hosts(state.config) do
       [] ->
         nil
 
@@ -1175,7 +1285,7 @@ defmodule SymphonyElixir.Orchestrator do
   end
 
   defp worker_host_slots_available?(%State{} = state, worker_host) when is_binary(worker_host) do
-    case Config.settings!().worker.max_concurrent_agents_per_host do
+    case config_worker_max_concurrent_agents_per_host(state.config) do
       limit when is_integer(limit) and limit > 0 ->
         running_worker_host_count(state.running, worker_host) < limit
 
@@ -1212,7 +1322,7 @@ defmodule SymphonyElixir.Orchestrator do
 
   defp available_slots(%State{} = state) do
     max(
-      (state.max_concurrent_agents || Config.settings!().agent.max_concurrent_agents) -
+      (state.max_concurrent_agents || config_max_concurrent_agents(state.config)) -
         map_size(state.running),
       0
     )
@@ -1252,7 +1362,7 @@ defmodule SymphonyElixir.Orchestrator do
   @impl true
   def handle_call(:snapshot, _from, state) do
     state = refresh_runtime_config(state)
-    config = Config.settings!()
+    config = state.config
     now = DateTime.utc_now()
     now_ms = System.monotonic_time(:millisecond)
 
@@ -1263,7 +1373,7 @@ defmodule SymphonyElixir.Orchestrator do
           issue_id: issue_id,
           identifier: metadata.identifier,
           state: metadata.issue.state,
-          runtime_adapter: Map.get(metadata, :runtime_adapter) || config.runtime.adapter,
+          runtime_adapter: Map.get(metadata, :runtime_adapter) || config_runtime_adapter(config),
           phase: Map.get(metadata, :phase) || runtime_phase_for_issue(Map.get(metadata, :issue)),
           status: Map.get(metadata, :status),
           worker_host: Map.get(metadata, :worker_host),
@@ -1302,7 +1412,7 @@ defmodule SymphonyElixir.Orchestrator do
           due_in_ms: max(0, due_at_ms - now_ms),
           identifier: Map.get(retry, :identifier),
           error: Map.get(retry, :error),
-          runtime_adapter: Map.get(retry, :runtime_adapter) || config.runtime.adapter,
+          runtime_adapter: Map.get(retry, :runtime_adapter) || config_runtime_adapter(config),
           worker_host: Map.get(retry, :worker_host),
           workspace_path: Map.get(retry, :workspace_path),
           model_id: Map.get(retry, :model_id),
@@ -1325,7 +1435,7 @@ defmodule SymphonyElixir.Orchestrator do
        codex_totals: state.codex_totals,
        rate_limits: Map.get(state, :codex_rate_limits),
        polling: polling_snapshot(state, now_ms, config),
-       runtime: runtime_identity_snapshot(config)
+       runtime: runtime_identity_snapshot(config, state)
      }, state}
   end
 
@@ -1358,14 +1468,18 @@ defmodule SymphonyElixir.Orchestrator do
   end
 
   defp routing_snapshot(config) do
-    %{
-      tracker: config.tracker.kind,
-      mode: config.tracker.routing,
-      source: routing_source(config),
-      scope: routing_scope(config),
-      active_states: config.tracker.active_states,
-      terminal_states: config.tracker.terminal_states
-    }
+    if is_nil(config) do
+      nil
+    else
+      %{
+        tracker: config.tracker.kind,
+        mode: config.tracker.routing,
+        source: routing_source(config),
+        scope: routing_scope(config),
+        active_states: config.tracker.active_states,
+        terminal_states: config.tracker.terminal_states
+      }
+    end
   end
 
   defp routing_scope(config) do
@@ -1386,13 +1500,17 @@ defmodule SymphonyElixir.Orchestrator do
   end
 
   defp issue_routing_payload(%Issue{} = issue, config) do
-    %{
-      mode: config.tracker.routing,
-      source: routing_source(config),
-      assigned_to_worker: issue.assigned_to_worker,
-      assignee_id: issue.assignee_id,
-      delegate_id: issue.delegate_id
-    }
+    if is_nil(config) do
+      nil
+    else
+      %{
+        mode: config.tracker.routing,
+        source: routing_source(config),
+        assigned_to_worker: issue.assigned_to_worker,
+        assignee_id: issue.assignee_id,
+        delegate_id: issue.delegate_id
+      }
+    end
   end
 
   defp issue_routing_payload(_issue, _config), do: nil
@@ -1434,6 +1552,7 @@ defmodule SymphonyElixir.Orchestrator do
   defp poll_error_type(:missing_linear_issue_scope), do: :configuration_error
   defp poll_error_type(:missing_tracker_kind), do: :configuration_error
   defp poll_error_type(:missing_runtime_adapter), do: :configuration_error
+  defp poll_error_type(:missing_valid_workflow_config), do: :configuration_error
   defp poll_error_type({:unsupported_tracker_kind, _kind}), do: :configuration_error
   defp poll_error_type({:unsupported_runtime_adapter, _adapter}), do: :configuration_error
   defp poll_error_type({:invalid_workflow_config, _message}), do: :configuration_error
@@ -1442,18 +1561,19 @@ defmodule SymphonyElixir.Orchestrator do
   defp poll_error_type({:workflow_parse_error, _reason}), do: :configuration_error
   defp poll_error_type(_reason), do: :linear_error
 
-  defp runtime_identity_snapshot(config) do
+  defp runtime_identity_snapshot(config, %State{} = state) do
     cwd = File.cwd!()
 
     %{
       service_cwd: cwd,
       workflow_path: Workflow.workflow_file_path(),
-      runtime_adapter: config.runtime.adapter,
-      codex_command: config.codex.command,
-      droid_command: config.droid.command,
-      droid_model: config.droid.model,
-      droid_auto: config.droid.auto,
-      worker_ssh_hosts: config.worker.ssh_hosts,
+      runtime_adapter: config_runtime_adapter(config),
+      codex_command: config_codex_command(config),
+      droid_command: config_droid_command(config),
+      droid_model: config_droid_model(config),
+      droid_auto: config_droid_auto(config),
+      worker_ssh_hosts: config_worker_ssh_hosts(config),
+      configuration_error: configuration_error_payload(state),
       branch: git_metadata(cwd, ["branch", "--show-current"]),
       commit: git_metadata(cwd, ["rev-parse", "HEAD"])
     }
@@ -1475,6 +1595,58 @@ defmodule SymphonyElixir.Orchestrator do
 
   defp blank_to_nil(""), do: nil
   defp blank_to_nil(value), do: value
+
+  defp config_poll_interval_ms(nil), do: @default_poll_interval_ms
+  defp config_poll_interval_ms(config), do: config.polling.interval_ms
+
+  defp config_max_concurrent_agents(nil), do: @default_max_concurrent_agents
+  defp config_max_concurrent_agents(config), do: config.agent.max_concurrent_agents
+
+  defp config_max_concurrent_agents_for_state(nil, state_name),
+    do: Config.max_concurrent_agents_for_state(state_name)
+
+  defp config_max_concurrent_agents_for_state(config, state_name) when is_binary(state_name) do
+    Map.get(
+      config.agent.max_concurrent_agents_by_state,
+      Schema.normalize_issue_state(state_name),
+      config.agent.max_concurrent_agents
+    )
+  end
+
+  defp config_max_concurrent_agents_for_state(config, _state_name), do: config_max_concurrent_agents(config)
+
+  defp config_max_retry_backoff_ms(nil), do: @default_max_retry_backoff_ms
+  defp config_max_retry_backoff_ms(config), do: config.agent.max_retry_backoff_ms
+
+  defp config_runtime_stall_timeout_ms(nil), do: 0
+
+  defp config_runtime_stall_timeout_ms(config) do
+    case config.runtime.adapter do
+      "droid" -> config.droid.stall_timeout_ms
+      _ -> config.codex.stall_timeout_ms
+    end
+  end
+
+  defp config_runtime_adapter(nil), do: nil
+  defp config_runtime_adapter(config), do: config.runtime.adapter
+
+  defp config_codex_command(nil), do: nil
+  defp config_codex_command(config), do: config.codex.command
+
+  defp config_droid_command(nil), do: nil
+  defp config_droid_command(config), do: config.droid.command
+
+  defp config_droid_model(nil), do: nil
+  defp config_droid_model(config), do: config.droid.model
+
+  defp config_droid_auto(nil), do: nil
+  defp config_droid_auto(config), do: config.droid.auto
+
+  defp config_worker_ssh_hosts(nil), do: Config.settings!().worker.ssh_hosts
+  defp config_worker_ssh_hosts(config), do: config.worker.ssh_hosts
+
+  defp config_worker_max_concurrent_agents_per_host(nil), do: Config.settings!().worker.max_concurrent_agents_per_host
+  defp config_worker_max_concurrent_agents_per_host(config), do: config.worker.max_concurrent_agents_per_host
 
   defp present_string?(value) when is_binary(value), do: String.trim(value) != ""
   defp present_string?(_value), do: false
@@ -1723,13 +1895,24 @@ defmodule SymphonyElixir.Orchestrator do
   defp record_session_completion_totals(state, _running_entry), do: state
 
   defp refresh_runtime_config(%State{} = state) do
-    config = Config.settings!()
+    case Config.settings() do
+      {:ok, config} ->
+        %{
+          state
+          | config: config,
+            configuration_error: nil,
+            configuration_error_at: nil,
+            poll_interval_ms: config_poll_interval_ms(config),
+            max_concurrent_agents: config_max_concurrent_agents(config)
+        }
 
-    %{
-      state
-      | poll_interval_ms: config.polling.interval_ms,
-        max_concurrent_agents: config.agent.max_concurrent_agents
-    }
+      {:error, reason} ->
+        %{
+          state
+          | configuration_error: reason,
+            configuration_error_at: configuration_error_at(state, reason)
+        }
+    end
   end
 
   defp retry_candidate_issue?(%Issue{} = issue, terminal_states) do
@@ -1738,7 +1921,7 @@ defmodule SymphonyElixir.Orchestrator do
   end
 
   defp dispatch_slots_available?(%Issue{} = issue, %State{} = state) do
-    available_slots(state) > 0 and state_slots_available?(issue, state.running)
+    available_slots(state) > 0 and state_slots_available?(issue, state)
   end
 
   defp apply_codex_token_delta(
