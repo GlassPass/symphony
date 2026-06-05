@@ -6,6 +6,7 @@ defmodule SymphonyElixir.Runtime.Droid do
   alias SymphonyElixir.{Config, PathSafety, SSH}
 
   @port_line_bytes 1_048_576
+  @termination_grace_ms 50
   @identity_marker "__SYMPHONY_DROID_IDENTITY__"
   @branch_marker "__SYMPHONY_DROID_BRANCH__"
   @exit_marker "__SYMPHONY_DROID_EXIT__"
@@ -566,6 +567,9 @@ defmodule SymphonyElixir.Runtime.Droid do
   end
 
   defp stop_port(port) when is_port(port) do
+    pids = port |> port_os_pid() |> process_tree_pids()
+    terminate_pids(pids, "TERM")
+
     case :erlang.port_info(port) do
       :undefined ->
         :ok
@@ -579,6 +583,80 @@ defmodule SymphonyElixir.Runtime.Droid do
             :ok
         end
     end
+
+    Process.sleep(@termination_grace_ms)
+    pids |> Enum.filter(&process_alive?/1) |> terminate_pids("KILL")
+  end
+
+  defp port_os_pid(port) when is_port(port) do
+    case :erlang.port_info(port, :os_pid) do
+      {:os_pid, pid} when is_integer(pid) and pid > 0 -> pid
+      _ -> nil
+    end
+  end
+
+  defp process_tree_pids(nil), do: []
+
+  defp process_tree_pids(pid) when is_integer(pid) and pid > 0 do
+    children = child_pids(pid)
+
+    Enum.flat_map(children, &process_tree_pids/1) ++ [pid]
+  end
+
+  defp child_pids(pid) when is_integer(pid) and pid > 0 do
+    case System.find_executable("pgrep") do
+      nil ->
+        []
+
+      pgrep ->
+        case System.cmd(pgrep, ["-P", Integer.to_string(pid)], stderr_to_stdout: true) do
+          {output, 0} ->
+            output
+            |> String.split("\n", trim: true)
+            |> Enum.flat_map(&parse_pid/1)
+
+          _ ->
+            []
+        end
+    end
+  rescue
+    _error -> []
+  end
+
+  defp parse_pid(value) when is_binary(value) do
+    case Integer.parse(String.trim(value)) do
+      {pid, ""} when pid > 0 -> [pid]
+      _ -> []
+    end
+  end
+
+  defp terminate_pids([], _signal), do: :ok
+
+  defp terminate_pids(pids, signal) when signal in ["TERM", "KILL"] do
+    Enum.each(pids, fn pid ->
+      case System.find_executable("kill") do
+        nil ->
+          :ok
+
+        kill ->
+          System.cmd(kill, ["-#{signal}", Integer.to_string(pid)], stderr_to_stdout: true)
+          :ok
+      end
+    end)
+  rescue
+    _error -> :ok
+  end
+
+  defp process_alive?(pid) when is_integer(pid) and pid > 0 do
+    case System.find_executable("kill") do
+      nil ->
+        false
+
+      kill ->
+        match?({_output, 0}, System.cmd(kill, ["-0", Integer.to_string(pid)], stderr_to_stdout: true))
+    end
+  rescue
+    _error -> false
   end
 
   defp issue_identifier(%{identifier: identifier}) when is_binary(identifier) and identifier != "", do: identifier

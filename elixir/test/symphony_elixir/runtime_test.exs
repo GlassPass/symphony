@@ -303,6 +303,7 @@ defmodule SymphonyElixir.RuntimeTest do
 
       File.mkdir_p!(workspace)
       System.put_env("PATH", test_root <> ":" <> (previous_path || ""))
+      System.cmd("git", ["-C", workspace, "init", "-b", "gp-agent/MT-DROID-FAIL"], stderr_to_stdout: true)
 
       issue = %Issue{
         id: "issue-runtime-droid-fail",
@@ -327,12 +328,33 @@ defmodule SymphonyElixir.RuntimeTest do
       File.chmod!(droid_binary, 0o755)
 
       assert {:ok, session} = Runtime.start_session(workspace)
+      canonical_workspace = session.workspace
 
       assert {:error, {:droid_invalid_json, _}} =
                Runtime.run_turn(session, "prompt", issue, on_message: fn update -> send(self(), {:droid_update, update}) end)
 
-      assert_receive {:droid_update, %{event: :malformed, raw: raw, exit_code: 0}}, 1_000
+      assert_receive {:droid_update,
+                      %{
+                        event: :malformed,
+                        raw: raw,
+                        exit_code: 0,
+                        droid_command: "droid",
+                        droid_argv: invalid_json_argv,
+                        execution_identity: %{
+                          issue_identifier: "MT-DROID-FAIL",
+                          run_id: invalid_json_run_id
+                        },
+                        branch: "gp-agent/MT-DROID-FAIL",
+                        log_path: invalid_json_log_path,
+                        duration_ms: invalid_json_duration_ms
+                      }},
+                     1_000
+
       assert raw =~ "not json at all"
+      assert ["exec", "--cwd", ^canonical_workspace, "--output-format", "json" | _] = invalid_json_argv
+      assert String.starts_with?(invalid_json_run_id, "droid-MT-DROID-FAIL-")
+      assert String.ends_with?(invalid_json_log_path, ".log")
+      assert is_integer(invalid_json_duration_ms)
 
       File.write!(droid_binary, """
       #!/bin/sh
@@ -347,8 +369,88 @@ defmodule SymphonyElixir.RuntimeTest do
       assert {:error, {:droid_exit_status, 42}} =
                Runtime.run_turn(session, "prompt", issue, on_message: fn update -> send(self(), {:droid_update, update}) end)
 
-      assert_receive {:droid_update, %{event: :turn_failed, exit_code: 42, raw: raw}}, 1_000
+      assert_receive {:droid_update,
+                      %{
+                        event: :turn_failed,
+                        reason: {:droid_exit_status, 42},
+                        exit_code: 42,
+                        raw: raw,
+                        droid_command: "droid",
+                        droid_argv: failed_argv,
+                        execution_identity: %{
+                          issue_identifier: "MT-DROID-FAIL",
+                          run_id: failed_run_id
+                        },
+                        branch: "gp-agent/MT-DROID-FAIL",
+                        log_path: failed_log_path,
+                        duration_ms: failed_duration_ms
+                      }},
+                     1_000
+
       assert raw =~ "custom:CLIProxyAPI-Codex-GPT-5.5-0"
+      assert ["exec", "--cwd", ^canonical_workspace, "--output-format", "json" | _] = failed_argv
+      assert String.starts_with?(failed_run_id, "droid-MT-DROID-FAIL-")
+      assert String.ends_with?(failed_log_path, ".log")
+      assert is_integer(failed_duration_ms)
+    after
+      File.rm_rf(test_root)
+    end
+  end
+
+  test "droid runtime reports pre-spawn startup diagnostics" do
+    test_root =
+      Path.join(
+        System.tmp_dir!(),
+        "symphony-elixir-runtime-droid-startup-failure-#{System.unique_integer([:positive])}"
+      )
+
+    previous_path = System.get_env("PATH")
+    on_exit(fn -> restore_env("PATH", previous_path) end)
+
+    try do
+      workspace_root = Path.join(test_root, "workspaces")
+      workspace = Path.join(workspace_root, "MT-DROID-STARTUP")
+
+      File.mkdir_p!(workspace)
+      System.put_env("PATH", test_root)
+
+      issue = %Issue{
+        id: "issue-runtime-droid-startup",
+        identifier: "MT-DROID-STARTUP",
+        title: "Runtime Droid startup failure",
+        state: "In Progress",
+        assigned_to_worker: true
+      }
+
+      write_workflow_file!(Workflow.workflow_file_path(),
+        runtime_adapter: "droid",
+        workspace_root: workspace_root,
+        droid_command: "droid"
+      )
+
+      assert {:ok, session} = Runtime.start_session(workspace)
+      canonical_workspace = session.workspace
+
+      assert {:error, :bash_not_found} =
+               Runtime.run_turn(session, "prompt", issue, on_message: fn update -> send(self(), {:droid_update, update}) end)
+
+      assert_receive {:droid_update,
+                      %{
+                        event: :startup_failed,
+                        reason: :bash_not_found,
+                        droid_command: "droid",
+                        droid_argv: startup_argv,
+                        session_id: startup_session_id,
+                        log_path: startup_log_path,
+                        workspace_path: ^canonical_workspace,
+                        issue_identifier: "MT-DROID-STARTUP",
+                        attempt: 1
+                      }},
+                     1_000
+
+      assert ["exec", "--cwd", ^canonical_workspace, "--output-format", "json" | _] = startup_argv
+      assert String.starts_with?(startup_session_id, "droid-MT-DROID-STARTUP-")
+      assert String.ends_with?(startup_log_path, ".log")
     after
       File.rm_rf(test_root)
     end
@@ -363,6 +465,8 @@ defmodule SymphonyElixir.RuntimeTest do
 
     previous_path = System.get_env("PATH")
     on_exit(fn -> restore_env("PATH", previous_path) end)
+    droid_pid_file = Path.join(test_root, "droid.pid")
+    child_pid_file = Path.join(test_root, "child.pid")
 
     try do
       workspace_root = Path.join(test_root, "workspaces")
@@ -374,7 +478,10 @@ defmodule SymphonyElixir.RuntimeTest do
 
       File.write!(droid_binary, """
       #!/bin/sh
-      sleep 1
+      printf '%s\\n' "$$" > "#{droid_pid_file}"
+      (trap '' HUP TERM; while true; do sleep 1; done) &
+      printf '%s\\n' "$!" > "#{child_pid_file}"
+      wait
       """)
 
       File.chmod!(droid_binary, 0o755)
@@ -383,8 +490,8 @@ defmodule SymphonyElixir.RuntimeTest do
         runtime_adapter: "droid",
         workspace_root: workspace_root,
         droid_command: "droid",
-        droid_turn_timeout_ms: 25,
-        droid_stall_timeout_ms: 25
+        droid_turn_timeout_ms: 100,
+        droid_stall_timeout_ms: 100
       )
 
       issue = %Issue{
@@ -395,16 +502,36 @@ defmodule SymphonyElixir.RuntimeTest do
         assigned_to_worker: true
       }
 
-      assert Config.runtime_stall_timeout_ms() == 25
+      assert Config.runtime_stall_timeout_ms() == 100
       assert {:ok, session} = Runtime.start_session(workspace)
+      canonical_workspace = session.workspace
 
-      assert {:error, {:droid_timeout, 25}} =
+      assert {:error, {:droid_timeout, 100}} =
                Runtime.run_turn(session, "prompt", issue, on_message: fn update -> send(self(), {:droid_update, update}) end)
 
-      assert_receive {:droid_update, %{event: :turn_timed_out, duration_ms: duration_ms, log_path: log_path}}, 1_000
-      assert duration_ms >= 25
+      child_pid = wait_for_pid_file!(child_pid_file)
+
+      assert_receive {:droid_update,
+                      %{
+                        event: :turn_timed_out,
+                        reason: {:droid_timeout, 100},
+                        duration_ms: duration_ms,
+                        log_path: log_path,
+                        droid_command: "droid",
+                        droid_argv: timeout_argv,
+                        workspace_path: ^canonical_workspace,
+                        issue_identifier: "MT-DROID-TIMEOUT",
+                        payload: %{timeout_ms: 100}
+                      }},
+                     1_000
+
+      assert duration_ms >= 100
       assert String.ends_with?(log_path, ".log")
+      assert ["exec", "--cwd", ^canonical_workspace, "--output-format", "json" | _] = timeout_argv
+      refute_process_alive_eventually(child_pid)
     after
+      cleanup_pid_file(child_pid_file)
+      cleanup_pid_file(droid_pid_file)
       File.rm_rf(test_root)
     end
   end
@@ -593,5 +720,62 @@ defmodule SymphonyElixir.RuntimeTest do
     if Process.whereis(SymphonyElixir.WorkflowStore) do
       SymphonyElixir.WorkflowStore.force_reload()
     end
+  end
+
+  defp wait_for_pid_file!(path, attempts \\ 20)
+
+  defp wait_for_pid_file!(path, attempts) when attempts > 0 do
+    case File.read(path) do
+      {:ok, contents} ->
+        contents
+        |> String.trim()
+        |> tap(fn pid -> assert pid =~ ~r/^\d+$/ end)
+
+      {:error, _reason} ->
+        Process.sleep(25)
+        wait_for_pid_file!(path, attempts - 1)
+    end
+  end
+
+  defp wait_for_pid_file!(path, 0), do: flunk("pid file was not written: #{path}")
+
+  defp refute_process_alive_eventually(pid, attempts \\ 20)
+
+  defp refute_process_alive_eventually(pid, attempts) when attempts > 0 do
+    if process_alive?(pid) do
+      Process.sleep(25)
+      refute_process_alive_eventually(pid, attempts - 1)
+    else
+      refute process_alive?(pid)
+    end
+  end
+
+  defp refute_process_alive_eventually(pid, 0), do: refute(process_alive?(pid), "expected pid #{pid} to be stopped")
+
+  defp process_alive?(pid) when is_binary(pid) do
+    case System.cmd("kill", ["-0", pid], stderr_to_stdout: true) do
+      {_output, 0} -> true
+      {_output, _status} -> false
+    end
+  end
+
+  defp cleanup_pid_file(path) do
+    case File.read(path) do
+      {:ok, contents} ->
+        contents
+        |> String.trim()
+        |> kill_pid()
+
+      {:error, _reason} ->
+        :ok
+    end
+  end
+
+  defp kill_pid(pid) when is_binary(pid) do
+    if pid =~ ~r/^\d+$/ and process_alive?(pid) do
+      System.cmd("kill", ["-KILL", pid], stderr_to_stdout: true)
+    end
+
+    :ok
   end
 end

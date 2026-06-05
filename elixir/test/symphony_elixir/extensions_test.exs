@@ -417,10 +417,28 @@ defmodule SymphonyElixir.ExtensionsTest do
                    "mode" => "delegate",
                    "source" => "linear_delegate_polling"
                  },
-                 "droid_command" => nil,
-                 "droid_argv" => nil,
-                 "execution_identity" => nil,
-                 "branch" => nil
+                 "droid_command" => "droid",
+                 "droid_argv" => [
+                   "exec",
+                   "--cwd",
+                   "/tmp/symphony/MT-RETRY",
+                   "--output-format",
+                   "json",
+                   "--model",
+                   "custom:CLIProxyAPI-Codex-GPT-5.5-0",
+                   "[prompt redacted]"
+                 ],
+                 "execution_identity" => %{
+                   "whoami" => "gp-agent",
+                   "home" => "/Users/gp-agent",
+                   "pwd" => "/tmp/symphony/MT-RETRY",
+                   "gp_instance" => "11",
+                   "issue_identifier" => "MT-RETRY",
+                   "run_id" => "droid-retry-run",
+                   "droid_path" => "/Users/gp-agent/.local/bin/droid",
+                   "process_owner" => "gp-agent"
+                 },
+                 "branch" => "gp-agent/MT-RETRY"
                }
              ],
              "codex_totals" => %{
@@ -552,6 +570,28 @@ defmodule SymphonyElixir.ExtensionsTest do
                "attempt" => 2,
                "status" => "timed_out",
                "error" => "droid timed out after 25ms",
+               "droid_command" => "droid",
+               "droid_argv" => [
+                 "exec",
+                 "--cwd",
+                 "/tmp/symphony/MT-RETRY",
+                 "--output-format",
+                 "json",
+                 "--model",
+                 "custom:CLIProxyAPI-Codex-GPT-5.5-0",
+                 "[prompt redacted]"
+               ],
+               "execution_identity" => %{
+                 "whoami" => "gp-agent",
+                 "home" => "/Users/gp-agent",
+                 "pwd" => "/tmp/symphony/MT-RETRY",
+                 "gp_instance" => "11",
+                 "issue_identifier" => "MT-RETRY",
+                 "run_id" => "droid-retry-run",
+                 "droid_path" => "/Users/gp-agent/.local/bin/droid",
+                 "process_owner" => "gp-agent"
+               },
+               "branch" => "gp-agent/MT-RETRY",
                "log_reference" => %{
                  "path" => "/tmp/symphony/MT-RETRY/.symphony/droid/droid-retry-run.log"
                }
@@ -884,6 +924,28 @@ defmodule SymphonyElixir.ExtensionsTest do
           workspace_path: "/tmp/symphony/MT-RETRY",
           log_path: "/tmp/symphony/MT-RETRY/.symphony/droid/droid-retry-run.log",
           duration_ms: 25,
+          droid_command: "droid",
+          droid_argv: [
+            "exec",
+            "--cwd",
+            "/tmp/symphony/MT-RETRY",
+            "--output-format",
+            "json",
+            "--model",
+            "custom:CLIProxyAPI-Codex-GPT-5.5-0",
+            "[prompt redacted]"
+          ],
+          execution_identity: %{
+            whoami: "gp-agent",
+            home: "/Users/gp-agent",
+            pwd: "/tmp/symphony/MT-RETRY",
+            gp_instance: "11",
+            issue_identifier: "MT-RETRY",
+            run_id: "droid-retry-run",
+            droid_path: "/Users/gp-agent/.local/bin/droid",
+            process_owner: "gp-agent"
+          },
+          branch: "gp-agent/MT-RETRY",
           routing: %{
             assigned_to_worker: true,
             assignee_id: nil,

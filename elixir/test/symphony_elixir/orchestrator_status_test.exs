@@ -734,6 +734,31 @@ defmodule SymphonyElixir.OrchestratorStatusTest do
       model_id: "custom:CLIProxyAPI-Codex-GPT-5.5-0",
       workspace_path: "/Users/gp-agent/Code/glasspass-workspaces/MT-500",
       log_path: "/Users/gp-agent/Code/glasspass-workspaces/MT-500/.symphony/droid/droid-MT-500-run.log",
+      exit_code: 42,
+      duration_ms: 987,
+      droid_command: "droid",
+      droid_argv: [
+        "exec",
+        "--cwd",
+        "/Users/gp-agent/Code/glasspass-workspaces/MT-500",
+        "--output-format",
+        "json",
+        "--model",
+        "custom:CLIProxyAPI-Codex-GPT-5.5-0",
+        "[prompt redacted]"
+      ],
+      execution_identity: %{
+        whoami: "gp-agent",
+        home: "/Users/gp-agent",
+        pwd: "/Users/gp-agent/Code/glasspass-workspaces/MT-500",
+        gp_instance: "11",
+        issue_identifier: "MT-500",
+        run_id: "droid-MT-500-run",
+        droid_path: "/Users/gp-agent/.local/bin/droid",
+        process_owner: "gp-agent"
+      },
+      branch: "gp-agent/MT-500",
+      failure_reason: "droid exec exited 42",
       phase: "implementation",
       routing: %{
         assigned_to_worker: true,
@@ -763,6 +788,31 @@ defmodule SymphonyElixir.OrchestratorStatusTest do
                model_id: "custom:CLIProxyAPI-Codex-GPT-5.5-0",
                workspace_path: "/Users/gp-agent/Code/glasspass-workspaces/MT-500",
                log_path: "/Users/gp-agent/Code/glasspass-workspaces/MT-500/.symphony/droid/droid-MT-500-run.log",
+               exit_code: 42,
+               duration_ms: 987,
+               droid_command: "droid",
+               droid_argv: [
+                 "exec",
+                 "--cwd",
+                 "/Users/gp-agent/Code/glasspass-workspaces/MT-500",
+                 "--output-format",
+                 "json",
+                 "--model",
+                 "custom:CLIProxyAPI-Codex-GPT-5.5-0",
+                 "[prompt redacted]"
+               ],
+               execution_identity: %{
+                 whoami: "gp-agent",
+                 home: "/Users/gp-agent",
+                 pwd: "/Users/gp-agent/Code/glasspass-workspaces/MT-500",
+                 gp_instance: "11",
+                 issue_identifier: "MT-500",
+                 run_id: "droid-MT-500-run",
+                 droid_path: "/Users/gp-agent/.local/bin/droid",
+                 process_owner: "gp-agent"
+               },
+               branch: "gp-agent/MT-500",
+               failure_reason: "droid exec exited 42",
                phase: "implementation",
                routing: %{
                  assigned_to_worker: true,
@@ -991,7 +1041,7 @@ defmodule SymphonyElixir.OrchestratorStatusTest do
 
     write_workflow_file!(Workflow.workflow_file_path(),
       tracker_kind: "memory",
-      runtime_adapter: "codex",
+      runtime_adapter: "droid",
       poll_interval_ms: 60_000
     )
 
@@ -1020,10 +1070,35 @@ defmodule SymphonyElixir.OrchestratorStatusTest do
               due_at_ms: System.monotonic_time(:millisecond),
               identifier: "MT-RETRY-CONFIG",
               error: "previous runtime failure",
-              runtime_adapter: "codex",
+              runtime_adapter: "droid",
+              model_id: "custom:CLIProxyAPI-Codex-GPT-5.5-0",
+              session_id: "droid-MT-RETRY-CONFIG-run",
+              log_path: "/Users/gp-agent/Code/glasspass-workspaces/MT-RETRY-CONFIG/.symphony/droid/droid-MT-RETRY-CONFIG-run.log",
+              droid_command: "droid",
+              droid_argv: [
+                "exec",
+                "--cwd",
+                "/Users/gp-agent/Code/glasspass-workspaces/MT-RETRY-CONFIG",
+                "--output-format",
+                "json",
+                "--model",
+                "custom:CLIProxyAPI-Codex-GPT-5.5-0",
+                "[prompt redacted]"
+              ],
+              execution_identity: %{
+                whoami: "gp-agent",
+                home: "/Users/gp-agent",
+                pwd: "/Users/gp-agent/Code/glasspass-workspaces/MT-RETRY-CONFIG",
+                gp_instance: "11",
+                issue_identifier: "MT-RETRY-CONFIG",
+                run_id: "droid-MT-RETRY-CONFIG-run",
+                droid_path: "/Users/gp-agent/.local/bin/droid",
+                process_owner: "gp-agent"
+              },
+              branch: "gp-agent/MT-RETRY-CONFIG",
               phase: "implementation",
               worker_host: nil,
-              workspace_path: nil,
+              workspace_path: "/Users/gp-agent/Code/glasspass-workspaces/MT-RETRY-CONFIG",
               routing: nil,
               failure_reason: nil,
               timeout_reason: nil,
@@ -1060,13 +1135,39 @@ defmodule SymphonyElixir.OrchestratorStatusTest do
              %{
                attempt: 2,
                identifier: "MT-RETRY-CONFIG",
-               runtime_adapter: "codex",
+               runtime_adapter: "droid",
+               model_id: "custom:CLIProxyAPI-Codex-GPT-5.5-0",
+               session_id: "droid-MT-RETRY-CONFIG-run",
+               log_path: "/Users/gp-agent/Code/glasspass-workspaces/MT-RETRY-CONFIG/.symphony/droid/droid-MT-RETRY-CONFIG-run.log",
+               droid_command: "droid",
+               droid_argv: [
+                 "exec",
+                 "--cwd",
+                 "/Users/gp-agent/Code/glasspass-workspaces/MT-RETRY-CONFIG",
+                 "--output-format",
+                 "json",
+                 "--model",
+                 "custom:CLIProxyAPI-Codex-GPT-5.5-0",
+                 "[prompt redacted]"
+               ],
+               execution_identity: %{
+                 whoami: "gp-agent",
+                 home: "/Users/gp-agent",
+                 pwd: "/Users/gp-agent/Code/glasspass-workspaces/MT-RETRY-CONFIG",
+                 gp_instance: "11",
+                 issue_identifier: "MT-RETRY-CONFIG",
+                 run_id: "droid-MT-RETRY-CONFIG-run",
+                 droid_path: "/Users/gp-agent/.local/bin/droid",
+                 process_owner: "gp-agent"
+               },
+               branch: "gp-agent/MT-RETRY-CONFIG",
+               workspace_path: "/Users/gp-agent/Code/glasspass-workspaces/MT-RETRY-CONFIG",
                status: "failed",
                failure_reason: "configuration error: " <> _
              }
            ] = snapshot.retrying
 
-    assert snapshot.runtime.runtime_adapter == "codex"
+    assert snapshot.runtime.runtime_adapter == "droid"
     assert snapshot.runtime.configuration_error.message =~ "runtime.adapter"
   end
 

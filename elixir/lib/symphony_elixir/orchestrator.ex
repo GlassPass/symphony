@@ -252,7 +252,7 @@ defmodule SymphonyElixir.Orchestrator do
         running_entry,
         %{
           error: error,
-          failure_reason: Map.get(running_entry, :failure_reason) || error
+          failure_reason: retry_failure_reason_from_running(running_entry, error)
         },
         state.config
       )
@@ -604,6 +604,10 @@ defmodule SymphonyElixir.Orchestrator do
         log_path: Map.get(running_entry, :log_path),
         duration_ms: elapsed_ms,
         session_id: Map.get(running_entry, :session_id),
+        droid_command: Map.get(running_entry, :droid_command),
+        droid_argv: Map.get(running_entry, :droid_argv),
+        execution_identity: Map.get(running_entry, :execution_identity),
+        branch: Map.get(running_entry, :branch),
         phase: Map.get(running_entry, :phase) || runtime_phase_for_issue(Map.get(running_entry, :issue)),
         routing: Map.get(running_entry, :routing) || issue_routing_payload(Map.get(running_entry, :issue), state.config),
         failure_reason: Map.get(running_entry, :failure_reason),
@@ -946,10 +950,14 @@ defmodule SymphonyElixir.Orchestrator do
     exit_code = pick_retry_metadata(previous_retry, metadata, :exit_code)
     duration_ms = pick_retry_metadata(previous_retry, metadata, :duration_ms)
     session_id = pick_retry_metadata(previous_retry, metadata, :session_id)
+    droid_command = pick_retry_metadata(previous_retry, metadata, :droid_command)
+    droid_argv = pick_retry_metadata(previous_retry, metadata, :droid_argv)
+    execution_identity = pick_retry_metadata(previous_retry, metadata, :execution_identity)
+    branch = pick_retry_metadata(previous_retry, metadata, :branch)
     phase = pick_retry_metadata(previous_retry, metadata, :phase)
     routing = pick_retry_metadata(previous_retry, metadata, :routing)
-    failure_reason = pick_retry_metadata(previous_retry, metadata, :failure_reason)
     timeout_reason = pick_retry_metadata(previous_retry, metadata, :timeout_reason)
+    failure_reason = pick_retry_failure_reason(previous_retry, metadata, timeout_reason)
     status = retry_status_from_reason(error, failure_reason, timeout_reason)
 
     if is_reference(old_timer) do
@@ -980,6 +988,10 @@ defmodule SymphonyElixir.Orchestrator do
             exit_code: exit_code,
             duration_ms: duration_ms,
             session_id: session_id,
+            droid_command: droid_command,
+            droid_argv: droid_argv,
+            execution_identity: execution_identity,
+            branch: branch,
             phase: phase,
             routing: routing,
             failure_reason: failure_reason,
@@ -1003,6 +1015,10 @@ defmodule SymphonyElixir.Orchestrator do
           exit_code: Map.get(retry_entry, :exit_code),
           duration_ms: Map.get(retry_entry, :duration_ms),
           session_id: Map.get(retry_entry, :session_id),
+          droid_command: Map.get(retry_entry, :droid_command),
+          droid_argv: Map.get(retry_entry, :droid_argv),
+          execution_identity: Map.get(retry_entry, :execution_identity),
+          branch: Map.get(retry_entry, :branch),
           phase: Map.get(retry_entry, :phase),
           routing: Map.get(retry_entry, :routing),
           failure_reason: Map.get(retry_entry, :failure_reason),
@@ -1172,6 +1188,10 @@ defmodule SymphonyElixir.Orchestrator do
         exit_code: Map.get(running_entry, :exit_code),
         duration_ms: Map.get(running_entry, :duration_ms),
         session_id: Map.get(running_entry, :session_id),
+        droid_command: Map.get(running_entry, :droid_command),
+        droid_argv: Map.get(running_entry, :droid_argv),
+        execution_identity: Map.get(running_entry, :execution_identity),
+        branch: Map.get(running_entry, :branch),
         phase: Map.get(running_entry, :phase) || runtime_phase_for_issue(Map.get(running_entry, :issue)),
         routing: Map.get(running_entry, :routing) || issue_routing_payload(Map.get(running_entry, :issue), config),
         failure_reason: Map.get(running_entry, :failure_reason),
@@ -1203,6 +1223,35 @@ defmodule SymphonyElixir.Orchestrator do
 
   defp pick_retry_metadata(previous_retry, metadata, key) do
     metadata[key] || Map.get(previous_retry, key)
+  end
+
+  defp pick_retry_failure_reason(previous_retry, metadata, timeout_reason) do
+    cond do
+      present_string?(metadata[:failure_reason]) ->
+        metadata[:failure_reason]
+
+      present_string?(timeout_reason) ->
+        nil
+
+      Map.has_key?(metadata, :failure_reason) ->
+        metadata[:failure_reason]
+
+      true ->
+        Map.get(previous_retry, :failure_reason)
+    end
+  end
+
+  defp retry_failure_reason_from_running(running_entry, fallback_error) do
+    cond do
+      present_string?(Map.get(running_entry, :failure_reason)) ->
+        Map.get(running_entry, :failure_reason)
+
+      present_string?(Map.get(running_entry, :timeout_reason)) ->
+        nil
+
+      true ->
+        fallback_error
+    end
   end
 
   defp retry_status_from_reason(error, failure_reason, timeout_reason) do
@@ -1420,6 +1469,10 @@ defmodule SymphonyElixir.Orchestrator do
           exit_code: Map.get(retry, :exit_code),
           duration_ms: Map.get(retry, :duration_ms),
           session_id: Map.get(retry, :session_id),
+          droid_command: Map.get(retry, :droid_command),
+          droid_argv: Map.get(retry, :droid_argv),
+          execution_identity: Map.get(retry, :execution_identity),
+          branch: Map.get(retry, :branch),
           phase: Map.get(retry, :phase),
           status: Map.get(retry, :status),
           routing: Map.get(retry, :routing),

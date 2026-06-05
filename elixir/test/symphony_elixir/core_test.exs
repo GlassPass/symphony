@@ -599,7 +599,31 @@ defmodule SymphonyElixir.CoreTest do
       phase: "implementation",
       model_id: "custom:CLIProxyAPI-Codex-GPT-5.5-0",
       log_path: "/Users/gp-agent/Code/glasspass-workspaces/MT-559/.symphony/droid/MT-559.log",
+      exit_code: 42,
       duration_ms: 1234,
+      droid_command: "droid",
+      droid_argv: [
+        "exec",
+        "--cwd",
+        "/Users/gp-agent/Code/glasspass-workspaces/MT-559",
+        "--output-format",
+        "json",
+        "--model",
+        "custom:CLIProxyAPI-Codex-GPT-5.5-0",
+        "[prompt redacted]"
+      ],
+      execution_identity: %{
+        whoami: "gp-agent",
+        home: "/Users/gp-agent",
+        pwd: "/Users/gp-agent/Code/glasspass-workspaces/MT-559",
+        gp_instance: "11",
+        issue_identifier: "MT-559",
+        run_id: "droid-MT-559-run",
+        droid_path: "/Users/gp-agent/.local/bin/droid",
+        process_owner: "gp-agent"
+      },
+      branch: "gp-agent/MT-559",
+      failure_reason: "model auth failed for custom:CLIProxyAPI-Codex-GPT-5.5-0",
       issue: %Issue{
         id: issue_id,
         identifier: "MT-559",
@@ -633,9 +657,33 @@ defmodule SymphonyElixir.CoreTest do
              phase: "implementation",
              model_id: "custom:CLIProxyAPI-Codex-GPT-5.5-0",
              log_path: "/Users/gp-agent/Code/glasspass-workspaces/MT-559/.symphony/droid/MT-559.log",
+             exit_code: 42,
              duration_ms: 1234,
-             failure_reason: "agent exited: :boom",
+             droid_command: "droid",
+             droid_argv: [
+               "exec",
+               "--cwd",
+               "/Users/gp-agent/Code/glasspass-workspaces/MT-559",
+               "--output-format",
+               "json",
+               "--model",
+               "custom:CLIProxyAPI-Codex-GPT-5.5-0",
+               "[prompt redacted]"
+             ],
+             execution_identity: %{
+               whoami: "gp-agent",
+               home: "/Users/gp-agent",
+               pwd: "/Users/gp-agent/Code/glasspass-workspaces/MT-559",
+               gp_instance: "11",
+               issue_identifier: "MT-559",
+               run_id: "droid-MT-559-run",
+               droid_path: "/Users/gp-agent/.local/bin/droid",
+               process_owner: "gp-agent"
+             },
+             branch: "gp-agent/MT-559",
+             failure_reason: "model auth failed for custom:CLIProxyAPI-Codex-GPT-5.5-0",
              timeout_reason: nil,
+             status: "failed",
              routing: %{
                assigned_to_worker: true,
                assignee_id: nil,
@@ -647,6 +695,98 @@ defmodule SymphonyElixir.CoreTest do
              state.retry_attempts[issue_id]
 
     assert_due_in_range(due_at_ms, 39_500, 40_500)
+  end
+
+  test "timed out droid worker exit preserves timeout diagnostics for retry" do
+    issue_id = "issue-timeout-retry"
+    ref = make_ref()
+    orchestrator_name = Module.concat(__MODULE__, :TimeoutRetryOrchestrator)
+    {:ok, pid} = Orchestrator.start_link(name: orchestrator_name)
+
+    on_exit(fn ->
+      if Process.alive?(pid) do
+        Process.exit(pid, :normal)
+      end
+    end)
+
+    initial_state = :sys.get_state(pid)
+
+    running_entry = %{
+      pid: self(),
+      ref: ref,
+      identifier: "MT-TIMEOUT",
+      retry_attempt: 1,
+      worker_host: "gp-agent@localhost",
+      workspace_path: "/Users/gp-agent/Code/glasspass-workspaces/MT-TIMEOUT",
+      runtime_adapter: "droid",
+      session_id: "droid-MT-TIMEOUT-run",
+      phase: "implementation",
+      model_id: "custom:CLIProxyAPI-Codex-GPT-5.5-0",
+      log_path: "/Users/gp-agent/Code/glasspass-workspaces/MT-TIMEOUT/.symphony/droid/MT-TIMEOUT.log",
+      duration_ms: 5_000,
+      droid_command: "droid",
+      droid_argv: ["exec", "--cwd", "/Users/gp-agent/Code/glasspass-workspaces/MT-TIMEOUT", "--output-format", "json"],
+      execution_identity: %{
+        whoami: "gp-agent",
+        home: "/Users/gp-agent",
+        pwd: "/Users/gp-agent/Code/glasspass-workspaces/MT-TIMEOUT",
+        gp_instance: "12",
+        issue_identifier: "MT-TIMEOUT",
+        run_id: "droid-MT-TIMEOUT-run",
+        droid_path: "/Users/gp-agent/.local/bin/droid",
+        process_owner: "gp-agent"
+      },
+      branch: "gp-agent/MT-TIMEOUT",
+      timeout_reason: "droid timed out after 5000ms",
+      issue: %Issue{
+        id: issue_id,
+        identifier: "MT-TIMEOUT",
+        state: "In Progress",
+        assigned_to_worker: true
+      },
+      started_at: DateTime.utc_now()
+    }
+
+    :sys.replace_state(pid, fn _ ->
+      initial_state
+      |> Map.put(:running, %{issue_id => running_entry})
+      |> Map.put(:claimed, MapSet.new([issue_id]))
+      |> Map.put(:retry_attempts, %{})
+    end)
+
+    send(pid, {:DOWN, ref, :process, self(), {%RuntimeError{message: "Agent run failed: {:droid_timeout, 5000}"}, []}})
+    Process.sleep(50)
+    state = :sys.get_state(pid)
+
+    assert %{
+             attempt: 2,
+             identifier: "MT-TIMEOUT",
+             error: "agent exited: " <> _,
+             status: "timed_out",
+             timeout_reason: "droid timed out after 5000ms",
+             failure_reason: nil,
+             worker_host: "gp-agent@localhost",
+             workspace_path: "/Users/gp-agent/Code/glasspass-workspaces/MT-TIMEOUT",
+             runtime_adapter: "droid",
+             session_id: "droid-MT-TIMEOUT-run",
+             phase: "implementation",
+             model_id: "custom:CLIProxyAPI-Codex-GPT-5.5-0",
+             log_path: "/Users/gp-agent/Code/glasspass-workspaces/MT-TIMEOUT/.symphony/droid/MT-TIMEOUT.log",
+             duration_ms: 5_000,
+             droid_command: "droid",
+             droid_argv: ["exec", "--cwd", "/Users/gp-agent/Code/glasspass-workspaces/MT-TIMEOUT", "--output-format", "json"],
+             execution_identity: %{
+               whoami: "gp-agent",
+               home: "/Users/gp-agent",
+               pwd: "/Users/gp-agent/Code/glasspass-workspaces/MT-TIMEOUT",
+               gp_instance: "12",
+               issue_identifier: "MT-TIMEOUT",
+               run_id: "droid-MT-TIMEOUT-run",
+               droid_path: "/Users/gp-agent/.local/bin/droid",
+               process_owner: "gp-agent"
+             },
+             branch: "gp-agent/MT-TIMEOUT"
+           } = state.retry_attempts[issue_id]
   end
 
   test "first abnormal worker exit waits before retrying" do
