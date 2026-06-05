@@ -796,6 +796,66 @@ defmodule SymphonyElixir.OrchestratorStatusTest do
     assert %{polling: %{checking?: true, next_poll_in_ms: nil}} = snapshot
   end
 
+  test "orchestrator snapshot exposes polling health, routing source, and runtime identity" do
+    write_workflow_file!(Workflow.workflow_file_path(),
+      tracker_project_slug: nil,
+      tracker_team_key: "DEV",
+      tracker_routing: "delegate",
+      tracker_active_states: ["Planning", "Ready For Work", "In Progress", "Rework"],
+      worker_ssh_hosts: ["gp-agent@localhost"],
+      poll_interval_ms: 10_000
+    )
+
+    orchestrator_name = Module.concat(__MODULE__, :PollingHealthOrchestrator)
+    {:ok, pid} = Orchestrator.start_link(name: orchestrator_name)
+
+    on_exit(fn ->
+      if Process.alive?(pid) do
+        Process.exit(pid, :normal)
+      end
+    end)
+
+    last_success_at = ~U[2026-06-05 10:00:00Z]
+    last_error_at = ~U[2026-06-05 10:01:00Z]
+
+    :sys.replace_state(pid, fn state ->
+      %{
+        state
+        | poll_interval_ms: 10_000,
+          last_poll_success_at: last_success_at,
+          last_poll_error: {:linear_api_status, 429},
+          last_poll_error_at: last_error_at,
+          poll_check_in_progress: false
+      }
+    end)
+
+    snapshot = GenServer.call(pid, :snapshot)
+
+    assert snapshot.polling.enabled? == true
+    assert snapshot.polling.poll_interval_ms == 10_000
+    assert snapshot.polling.last_success_at == last_success_at
+
+    assert snapshot.polling.last_error == %{
+             at: last_error_at,
+             type: :linear_rate_limit,
+             message: "{:linear_api_status, 429}"
+           }
+
+    assert snapshot.polling.routing == %{
+             tracker: "linear",
+             mode: "delegate",
+             source: "linear_delegate_polling",
+             scope: %{kind: :team_key, key: "DEV"},
+             active_states: ["Planning", "Ready For Work", "In Progress", "Rework"],
+             terminal_states: ["Closed", "Cancelled", "Canceled", "Duplicate", "Done"]
+           }
+
+    assert snapshot.runtime.service_cwd == File.cwd!()
+    assert snapshot.runtime.workflow_path == Workflow.workflow_file_path()
+    assert snapshot.runtime.runtime_adapter == "codex"
+    assert snapshot.runtime.worker_ssh_hosts == ["gp-agent@localhost"]
+  end
+
   test "orchestrator triggers an immediate poll cycle shortly after startup" do
     write_workflow_file!(Workflow.workflow_file_path(),
       tracker_api_token: nil,

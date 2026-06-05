@@ -20,6 +20,8 @@ defmodule SymphonyElixirWeb.Presenter do
           running: Enum.map(snapshot.running, &running_entry_payload/1),
           retrying: Enum.map(snapshot.retrying, &retry_entry_payload/1),
           codex_totals: snapshot.codex_totals,
+          polling: polling_payload(Map.get(snapshot, :polling)),
+          runtime: Map.get(snapshot, :runtime),
           rate_limits: snapshot.rate_limits
         }
 
@@ -108,6 +110,7 @@ defmodule SymphonyElixirWeb.Presenter do
       last_message: summarize_message(entry.last_codex_message),
       started_at: iso8601(entry.started_at),
       last_event_at: iso8601(entry.last_codex_timestamp),
+      routing: Map.get(entry, :routing),
       tokens: %{
         input_tokens: entry.codex_input_tokens,
         output_tokens: entry.codex_output_tokens,
@@ -139,6 +142,7 @@ defmodule SymphonyElixirWeb.Presenter do
       last_event: running.last_codex_event,
       last_message: summarize_message(running.last_codex_message),
       last_event_at: iso8601(running.last_codex_timestamp),
+      routing: Map.get(running, :routing),
       tokens: %{
         input_tokens: running.codex_input_tokens,
         output_tokens: running.codex_output_tokens,
@@ -180,6 +184,22 @@ defmodule SymphonyElixirWeb.Presenter do
 
   defp summarize_message(nil), do: nil
   defp summarize_message(message), do: StatusDashboard.humanize_codex_message(message)
+
+  defp polling_payload(nil), do: nil
+
+  defp polling_payload(polling) when is_map(polling) do
+    polling
+    |> Map.update(:last_success_at, nil, &iso8601/1)
+    |> Map.update(:last_error, nil, &polling_error_payload/1)
+  end
+
+  defp polling_payload(_polling), do: nil
+
+  defp polling_error_payload(error) when is_map(error) do
+    Map.update(error, :at, nil, &iso8601/1)
+  end
+
+  defp polling_error_payload(_error), do: nil
 
   defp due_at_iso8601(due_in_ms) when is_integer(due_in_ms) do
     DateTime.utc_now()

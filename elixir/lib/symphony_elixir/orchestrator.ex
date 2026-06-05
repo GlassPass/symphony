@@ -7,7 +7,7 @@ defmodule SymphonyElixir.Orchestrator do
   require Logger
   import Bitwise, only: [<<<: 2]
 
-  alias SymphonyElixir.{AgentRunner, Config, StatusDashboard, Tracker, Workspace}
+  alias SymphonyElixir.{AgentRunner, Config, StatusDashboard, Tracker, Workflow, Workspace}
   alias SymphonyElixir.Linear.Issue
 
   @continuation_retry_delay_ms 1_000
@@ -33,6 +33,9 @@ defmodule SymphonyElixir.Orchestrator do
       :poll_check_in_progress,
       :tick_timer_ref,
       :tick_token,
+      :last_poll_success_at,
+      :last_poll_error,
+      :last_poll_error_at,
       running: %{},
       completed: MapSet.new(),
       claimed: MapSet.new(),
@@ -225,55 +228,63 @@ defmodule SymphonyElixir.Orchestrator do
     state = reconcile_running_issues(state)
 
     with :ok <- Config.validate!(),
-         {:ok, issues} <- Tracker.fetch_candidate_issues(),
-         true <- available_slots(state) > 0 do
-      choose_issues(issues, state)
+         {:ok, issues} <- Tracker.fetch_candidate_issues() do
+      state = record_poll_success(state)
+
+      if available_slots(state) > 0 do
+        choose_issues(issues, state)
+      else
+        state
+      end
     else
-      {:error, :missing_linear_api_token} ->
-        Logger.error("Linear API token missing in WORKFLOW.md")
-        state
-
-      {:error, :missing_linear_project_slug} ->
-        Logger.error("Linear project slug missing in WORKFLOW.md")
-        state
-
-      {:error, :missing_linear_issue_scope} ->
-        Logger.error("Linear project_slug or team_key missing in WORKFLOW.md")
-        state
-
-      {:error, :missing_tracker_kind} ->
-        Logger.error("Tracker kind missing in WORKFLOW.md")
-
-        state
-
-      {:error, {:unsupported_tracker_kind, kind}} ->
-        Logger.error("Unsupported tracker kind in WORKFLOW.md: #{inspect(kind)}")
-
-        state
-
-      {:error, {:invalid_workflow_config, message}} ->
-        Logger.error("Invalid WORKFLOW.md config: #{message}")
-        state
-
-      {:error, {:missing_workflow_file, path, reason}} ->
-        Logger.error("Missing WORKFLOW.md at #{path}: #{inspect(reason)}")
-        state
-
-      {:error, :workflow_front_matter_not_a_map} ->
-        Logger.error("Failed to parse WORKFLOW.md: workflow front matter must decode to a map")
-        state
-
-      {:error, {:workflow_parse_error, reason}} ->
-        Logger.error("Failed to parse WORKFLOW.md: #{inspect(reason)}")
-        state
-
       {:error, reason} ->
-        Logger.error("Failed to fetch from Linear: #{inspect(reason)}")
-        state
-
-      false ->
-        state
+        log_poll_error(reason)
+        record_poll_error(state, reason)
     end
+  end
+
+  defp log_poll_error(:missing_linear_api_token) do
+    Logger.error("Linear API token missing in WORKFLOW.md")
+  end
+
+  defp log_poll_error(:missing_linear_project_slug) do
+    Logger.error("Linear project slug missing in WORKFLOW.md")
+  end
+
+  defp log_poll_error(:missing_linear_issue_scope) do
+    Logger.error("Linear project_slug or team_key missing in WORKFLOW.md")
+  end
+
+  defp log_poll_error(:missing_tracker_kind), do: Logger.error("Tracker kind missing in WORKFLOW.md")
+
+  defp log_poll_error({:unsupported_tracker_kind, kind}) do
+    Logger.error("Unsupported tracker kind in WORKFLOW.md: #{inspect(kind)}")
+  end
+
+  defp log_poll_error({:invalid_workflow_config, message}) do
+    Logger.error("Invalid WORKFLOW.md config: #{message}")
+  end
+
+  defp log_poll_error({:missing_workflow_file, path, reason}) do
+    Logger.error("Missing WORKFLOW.md at #{path}: #{inspect(reason)}")
+  end
+
+  defp log_poll_error(:workflow_front_matter_not_a_map) do
+    Logger.error("Failed to parse WORKFLOW.md: workflow front matter must decode to a map")
+  end
+
+  defp log_poll_error({:workflow_parse_error, reason}) do
+    Logger.error("Failed to parse WORKFLOW.md: #{inspect(reason)}")
+  end
+
+  defp log_poll_error(reason), do: Logger.error("Failed to fetch from Linear: #{inspect(reason)}")
+
+  defp record_poll_success(%State{} = state) do
+    %{state | last_poll_success_at: DateTime.utc_now()}
+  end
+
+  defp record_poll_error(%State{} = state, reason) do
+    %{state | last_poll_error: reason, last_poll_error_at: DateTime.utc_now()}
   end
 
   defp reconcile_running_issues(%State{} = state) do
@@ -1104,6 +1115,7 @@ defmodule SymphonyElixir.Orchestrator do
   @impl true
   def handle_call(:snapshot, _from, state) do
     state = refresh_runtime_config(state)
+    config = Config.settings!()
     now = DateTime.utc_now()
     now_ms = System.monotonic_time(:millisecond)
 
@@ -1126,6 +1138,7 @@ defmodule SymphonyElixir.Orchestrator do
           last_codex_timestamp: metadata.last_codex_timestamp,
           last_codex_message: metadata.last_codex_message,
           last_codex_event: metadata.last_codex_event,
+          routing: issue_routing_payload(metadata.issue, config),
           runtime_seconds: running_seconds(metadata.started_at, now)
         }
       end)
@@ -1150,11 +1163,8 @@ defmodule SymphonyElixir.Orchestrator do
        retrying: retrying,
        codex_totals: state.codex_totals,
        rate_limits: Map.get(state, :codex_rate_limits),
-       polling: %{
-         checking?: state.poll_check_in_progress == true,
-         next_poll_in_ms: next_poll_in_ms(state.next_poll_due_at_ms, now_ms),
-         poll_interval_ms: state.poll_interval_ms
-       }
+       polling: polling_snapshot(state, now_ms, config),
+       runtime: runtime_identity_snapshot(config)
      }, state}
   end
 
@@ -1172,6 +1182,117 @@ defmodule SymphonyElixir.Orchestrator do
        operations: ["poll", "reconcile"]
      }, state}
   end
+
+  defp polling_snapshot(%State{} = state, now_ms, config) do
+    %{
+      enabled?: true,
+      checking?: state.poll_check_in_progress == true,
+      next_poll_in_ms: next_poll_in_ms(state.next_poll_due_at_ms, now_ms),
+      poll_interval_ms: state.poll_interval_ms,
+      last_success_at: state.last_poll_success_at,
+      last_error: poll_error_payload(state.last_poll_error, state.last_poll_error_at),
+      manual_refresh: %{method: "POST", path: "/api/v1/refresh"},
+      routing: routing_snapshot(config)
+    }
+  end
+
+  defp routing_snapshot(config) do
+    %{
+      tracker: config.tracker.kind,
+      mode: config.tracker.routing,
+      source: routing_source(config),
+      scope: routing_scope(config),
+      active_states: config.tracker.active_states,
+      terminal_states: config.tracker.terminal_states
+    }
+  end
+
+  defp routing_scope(config) do
+    cond do
+      present_string?(config.tracker.team_key) ->
+        %{kind: :team_key, key: String.trim(config.tracker.team_key)}
+
+      present_string?(config.tracker.project_slug) ->
+        %{kind: :project_slug, key: String.trim(config.tracker.project_slug)}
+
+      true ->
+        nil
+    end
+  end
+
+  defp routing_source(config) do
+    "#{config.tracker.kind}_#{config.tracker.routing}_polling"
+  end
+
+  defp issue_routing_payload(%Issue{} = issue, config) do
+    %{
+      mode: config.tracker.routing,
+      source: routing_source(config),
+      assigned_to_worker: issue.assigned_to_worker,
+      assignee_id: issue.assignee_id,
+      delegate_id: issue.delegate_id
+    }
+  end
+
+  defp issue_routing_payload(_issue, _config), do: nil
+
+  defp poll_error_payload(nil, _last_poll_error_at), do: nil
+
+  defp poll_error_payload(reason, last_poll_error_at) do
+    %{
+      at: last_poll_error_at,
+      type: poll_error_type(reason),
+      message: inspect(reason)
+    }
+  end
+
+  defp poll_error_type({:linear_api_status, 429}), do: :linear_rate_limit
+  defp poll_error_type({:linear_api_status, _status}), do: :linear_api_error
+  defp poll_error_type({:linear_graphql_errors, _errors}), do: :linear_graphql_error
+  defp poll_error_type({:linear_api_request, _reason}), do: :linear_api_error
+  defp poll_error_type(:missing_linear_api_token), do: :configuration_error
+  defp poll_error_type(:missing_linear_issue_scope), do: :configuration_error
+  defp poll_error_type(:missing_tracker_kind), do: :configuration_error
+  defp poll_error_type({:unsupported_tracker_kind, _kind}), do: :configuration_error
+  defp poll_error_type({:invalid_workflow_config, _message}), do: :configuration_error
+  defp poll_error_type({:missing_workflow_file, _path, _reason}), do: :configuration_error
+  defp poll_error_type(:workflow_front_matter_not_a_map), do: :configuration_error
+  defp poll_error_type({:workflow_parse_error, _reason}), do: :configuration_error
+  defp poll_error_type(_reason), do: :linear_error
+
+  defp runtime_identity_snapshot(config) do
+    cwd = File.cwd!()
+
+    %{
+      service_cwd: cwd,
+      workflow_path: Workflow.workflow_file_path(),
+      runtime_adapter: "codex",
+      codex_command: config.codex.command,
+      worker_ssh_hosts: config.worker.ssh_hosts,
+      branch: git_metadata(cwd, ["branch", "--show-current"]),
+      commit: git_metadata(cwd, ["rev-parse", "HEAD"])
+    }
+  end
+
+  defp git_metadata(cwd, args) when is_binary(cwd) and is_list(args) do
+    case System.cmd("git", ["-C", cwd | args], stderr_to_stdout: true) do
+      {output, 0} ->
+        output
+        |> String.trim()
+        |> blank_to_nil()
+
+      _ ->
+        nil
+    end
+  rescue
+    _error -> nil
+  end
+
+  defp blank_to_nil(""), do: nil
+  defp blank_to_nil(value), do: value
+
+  defp present_string?(value) when is_binary(value), do: String.trim(value) != ""
+  defp present_string?(_value), do: false
 
   defp integrate_codex_update(running_entry, %{event: event, timestamp: timestamp} = update) do
     token_delta = extract_token_delta(running_entry, update)

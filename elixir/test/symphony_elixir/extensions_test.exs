@@ -356,6 +356,13 @@ defmodule SymphonyElixir.ExtensionsTest do
                  "last_message" => "rendered",
                  "started_at" => state_payload["running"] |> List.first() |> Map.fetch!("started_at"),
                  "last_event_at" => nil,
+                 "routing" => %{
+                   "assigned_to_worker" => true,
+                   "assignee_id" => "human-1",
+                   "delegate_id" => "agent-1",
+                   "mode" => "delegate",
+                   "source" => "linear_delegate_polling"
+                 },
                  "tokens" => %{"input_tokens" => 4, "output_tokens" => 8, "total_tokens" => 12}
                }
              ],
@@ -375,6 +382,36 @@ defmodule SymphonyElixir.ExtensionsTest do
                "output_tokens" => 8,
                "total_tokens" => 12,
                "seconds_running" => 42.5
+             },
+             "polling" => %{
+               "enabled?" => true,
+               "checking?" => false,
+               "next_poll_in_ms" => 2_000,
+               "poll_interval_ms" => 10_000,
+               "last_success_at" => "2026-06-05T10:00:00Z",
+               "last_error" => %{
+                 "at" => "2026-06-05T10:01:00Z",
+                 "message" => "{:linear_api_status, 429}",
+                 "type" => "linear_rate_limit"
+               },
+               "manual_refresh" => %{"method" => "POST", "path" => "/api/v1/refresh"},
+               "routing" => %{
+                 "tracker" => "linear",
+                 "mode" => "delegate",
+                 "source" => "linear_delegate_polling",
+                 "scope" => %{"kind" => "team_key", "key" => "DEV"},
+                 "active_states" => ["Planning", "Ready For Work", "In Progress", "Rework"],
+                 "terminal_states" => ["Closed", "Cancelled", "Canceled", "Duplicate", "Done"]
+               }
+             },
+             "runtime" => %{
+               "service_cwd" => File.cwd!(),
+               "workflow_path" => Workflow.workflow_file_path(),
+               "runtime_adapter" => "codex",
+               "codex_command" => "codex app-server",
+               "worker_ssh_hosts" => ["gp-agent@localhost"],
+               "branch" => "factory/symphony-clean-worktree-delegate-polling",
+               "commit" => "0b1392cb2fd6a1f78a067c11d71e4a56651b784c"
              },
              "rate_limits" => %{"primary" => %{"remaining" => 11}}
            }
@@ -401,6 +438,13 @@ defmodule SymphonyElixir.ExtensionsTest do
                "last_event" => "notification",
                "last_message" => "rendered",
                "last_event_at" => nil,
+               "routing" => %{
+                 "assigned_to_worker" => true,
+                 "assignee_id" => "human-1",
+                 "delegate_id" => "agent-1",
+                 "mode" => "delegate",
+                 "source" => "linear_delegate_polling"
+               },
                "tokens" => %{"input_tokens" => 4, "output_tokens" => 8, "total_tokens" => 12}
              },
              "retry" => nil,
@@ -548,6 +592,9 @@ defmodule SymphonyElixir.ExtensionsTest do
     assert html =~ "Offline"
     assert html =~ "Copy ID"
     assert html =~ "Codex update"
+    assert html =~ "Polling"
+    assert html =~ "linear_delegate_polling"
+    assert html =~ "gp-agent@localhost"
     refute html =~ "data-runtime-clock="
     refute html =~ "setInterval(refreshRuntimeClocks"
     refute html =~ "Refresh now"
@@ -699,6 +746,13 @@ defmodule SymphonyElixir.ExtensionsTest do
           codex_input_tokens: 4,
           codex_output_tokens: 8,
           codex_total_tokens: 12,
+          routing: %{
+            assigned_to_worker: true,
+            assignee_id: "human-1",
+            delegate_id: "agent-1",
+            mode: "delegate",
+            source: "linear_delegate_polling"
+          },
           started_at: DateTime.utc_now()
         }
       ],
@@ -712,6 +766,36 @@ defmodule SymphonyElixir.ExtensionsTest do
         }
       ],
       codex_totals: %{input_tokens: 4, output_tokens: 8, total_tokens: 12, seconds_running: 42.5},
+      polling: %{
+        enabled?: true,
+        checking?: false,
+        next_poll_in_ms: 2_000,
+        poll_interval_ms: 10_000,
+        last_success_at: ~U[2026-06-05 10:00:00Z],
+        last_error: %{
+          at: ~U[2026-06-05 10:01:00Z],
+          type: :linear_rate_limit,
+          message: "{:linear_api_status, 429}"
+        },
+        manual_refresh: %{method: "POST", path: "/api/v1/refresh"},
+        routing: %{
+          tracker: "linear",
+          mode: "delegate",
+          source: "linear_delegate_polling",
+          scope: %{kind: :team_key, key: "DEV"},
+          active_states: ["Planning", "Ready For Work", "In Progress", "Rework"],
+          terminal_states: ["Closed", "Cancelled", "Canceled", "Duplicate", "Done"]
+        }
+      },
+      runtime: %{
+        service_cwd: File.cwd!(),
+        workflow_path: Workflow.workflow_file_path(),
+        runtime_adapter: "codex",
+        codex_command: "codex app-server",
+        worker_ssh_hosts: ["gp-agent@localhost"],
+        branch: "factory/symphony-clean-worktree-delegate-polling",
+        commit: "0b1392cb2fd6a1f78a067c11d71e4a56651b784c"
+      },
       rate_limits: %{"primary" => %{"remaining" => 11}}
     }
   end

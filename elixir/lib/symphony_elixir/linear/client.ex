@@ -161,15 +161,13 @@ defmodule SymphonyElixir.Linear.Client do
   def fetch_candidate_issues do
     tracker = Config.settings!().tracker
 
-    cond do
-      is_nil(tracker.api_key) ->
-        {:error, :missing_linear_api_token}
-
-      true ->
-        with {:ok, issue_scope} <- issue_scope(tracker),
-             {:ok, routing_filter} <- routing_filter() do
-          do_fetch_by_states(issue_scope, tracker.active_states, routing_filter)
-        end
+    if is_nil(tracker.api_key) do
+      {:error, :missing_linear_api_token}
+    else
+      with {:ok, issue_scope} <- issue_scope(tracker),
+           {:ok, routing_filter} <- routing_filter() do
+        do_fetch_by_states(issue_scope, tracker.active_states, routing_filter)
+      end
     end
   end
 
@@ -177,21 +175,7 @@ defmodule SymphonyElixir.Linear.Client do
   def fetch_issues_by_states(state_names) when is_list(state_names) do
     normalized_states = Enum.map(state_names, &to_string/1) |> Enum.uniq()
 
-    if normalized_states == [] do
-      {:ok, []}
-    else
-      tracker = Config.settings!().tracker
-
-      cond do
-        is_nil(tracker.api_key) ->
-          {:error, :missing_linear_api_token}
-
-        true ->
-          with {:ok, issue_scope} <- issue_scope(tracker) do
-            do_fetch_by_states(issue_scope, normalized_states, nil)
-          end
-      end
-    end
+    fetch_non_empty_issues_by_states(normalized_states)
   end
 
   @spec fetch_issue_states_by_ids([String.t()]) :: {:ok, [Issue.t()]} | {:error, term()}
@@ -282,6 +266,20 @@ defmodule SymphonyElixir.Linear.Client do
 
       ids ->
         do_fetch_issue_states(ids, nil, graphql_fun)
+    end
+  end
+
+  defp fetch_non_empty_issues_by_states([]), do: {:ok, []}
+
+  defp fetch_non_empty_issues_by_states(normalized_states) do
+    tracker = Config.settings!().tracker
+
+    if is_nil(tracker.api_key) do
+      {:error, :missing_linear_api_token}
+    else
+      with {:ok, issue_scope} <- issue_scope(tracker) do
+        do_fetch_by_states(issue_scope, normalized_states, nil)
+      end
     end
   end
 

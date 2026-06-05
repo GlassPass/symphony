@@ -109,6 +109,17 @@ defmodule SymphonyElixirWeb.DashboardLive do
         <section class="section-card">
           <div class="section-header">
             <div>
+              <h2 class="section-title">Polling</h2>
+              <p class="section-copy">Delegate routing health, refresh state, and active runtime identity.</p>
+            </div>
+          </div>
+
+          <pre class="code-panel"><%= pretty_value(%{polling: Map.get(@payload, :polling), runtime: Map.get(@payload, :runtime)}) %></pre>
+        </section>
+
+        <section class="section-card">
+          <div class="section-header">
+            <div>
               <h2 class="section-title">Rate limits</h2>
               <p class="section-copy">Latest upstream rate-limit snapshot, when available.</p>
             </div>
