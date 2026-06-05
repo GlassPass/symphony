@@ -595,10 +595,18 @@ defmodule SymphonyElixir.CoreTest do
       worker_host: "gp-agent@localhost",
       workspace_path: "/Users/gp-agent/Code/glasspass-workspaces/MT-559",
       runtime_adapter: "droid",
+      session_id: "droid-MT-559-run",
+      phase: "implementation",
       model_id: "custom:CLIProxyAPI-Codex-GPT-5.5-0",
       log_path: "/Users/gp-agent/Code/glasspass-workspaces/MT-559/.symphony/droid/MT-559.log",
       duration_ms: 1234,
-      issue: %Issue{id: issue_id, identifier: "MT-559", state: "In Progress"},
+      issue: %Issue{
+        id: issue_id,
+        identifier: "MT-559",
+        state: "In Progress",
+        assigned_to_worker: true,
+        delegate_id: "agent-1"
+      },
       started_at: DateTime.utc_now()
     }
 
@@ -621,9 +629,20 @@ defmodule SymphonyElixir.CoreTest do
              worker_host: "gp-agent@localhost",
              workspace_path: "/Users/gp-agent/Code/glasspass-workspaces/MT-559",
              runtime_adapter: "droid",
+             session_id: "droid-MT-559-run",
+             phase: "implementation",
              model_id: "custom:CLIProxyAPI-Codex-GPT-5.5-0",
              log_path: "/Users/gp-agent/Code/glasspass-workspaces/MT-559/.symphony/droid/MT-559.log",
-             duration_ms: 1234
+             duration_ms: 1234,
+             failure_reason: "agent exited: :boom",
+             timeout_reason: nil,
+             routing: %{
+               assigned_to_worker: true,
+               assignee_id: nil,
+               delegate_id: "agent-1",
+               mode: "assignee",
+               source: "linear_assignee_polling"
+             }
            } =
              state.retry_attempts[issue_id]
 

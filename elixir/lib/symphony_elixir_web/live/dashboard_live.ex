@@ -152,10 +152,13 @@ defmodule SymphonyElixirWeb.DashboardLive do
                 <thead>
                   <tr>
                     <th>Issue</th>
-                    <th>State</th>
-                    <th>Session</th>
+                    <th>Adapter / phase</th>
+                    <th>Status</th>
+                    <th>Model / run</th>
+                    <th>Workspace / log</th>
                     <th>Runtime / turns</th>
                     <th>Codex update</th>
+                    <th>Reason</th>
                     <th>Tokens</th>
                   </tr>
                 </thead>
@@ -164,22 +167,31 @@ defmodule SymphonyElixirWeb.DashboardLive do
                     <td>
                       <div class="issue-stack">
                         <span class="issue-id"><%= entry.issue_identifier %></span>
+                        <span class="muted mono"><%= entry.issue_id %></span>
                         <a class="issue-link" href={"/api/v1/#{entry.issue_identifier}"}>JSON details</a>
                       </div>
                     </td>
                     <td>
-                      <span class={state_badge_class(entry.state)}>
-                        <%= entry.state %>
-                      </span>
+                      <div class="detail-stack">
+                        <span><%= text_or_na(entry.runtime_adapter) %></span>
+                        <span class="muted"><%= text_or_na(entry.phase) %></span>
+                      </div>
                     </td>
                     <td>
-                      <div class="session-stack">
-                        <%= if entry.session_id do %>
+                      <span class={state_badge_class(entry.status)}>
+                        <%= text_or_na(entry.status) %>
+                      </span>
+                      <div class="muted"><%= text_or_na(entry.state) %></div>
+                    </td>
+                    <td>
+                      <div class="session-stack detail-stack">
+                        <span class="mono"><%= text_or_na(entry.model_id) %></span>
+                        <%= if entry.run_id do %>
                           <button
                             type="button"
                             class="subtle-button"
                             data-label="Copy ID"
-                            data-copy={entry.session_id}
+                            data-copy={entry.run_id}
                             onclick="navigator.clipboard.writeText(this.dataset.copy); this.textContent = 'Copied'; clearTimeout(this._copyTimer); this._copyTimer = setTimeout(() => { this.textContent = this.dataset.label }, 1200);"
                           >
                             Copy ID
@@ -187,6 +199,12 @@ defmodule SymphonyElixirWeb.DashboardLive do
                         <% else %>
                           <span class="muted">n/a</span>
                         <% end %>
+                      </div>
+                    </td>
+                    <td>
+                      <div class="detail-stack">
+                        <span class="mono"><%= text_or_na(entry.workspace_path) %></span>
+                        <span class="muted mono"><%= text_or_na(log_reference_path(entry)) %></span>
                       </div>
                     </td>
                     <td class="numeric"><%= format_runtime_and_turns(entry.started_at, entry.turn_count, @now) %></td>
@@ -204,6 +222,7 @@ defmodule SymphonyElixirWeb.DashboardLive do
                         </span>
                       </div>
                     </td>
+                    <td><%= text_or_na(entry_reason(entry)) %></td>
                     <td>
                       <div class="token-stack numeric">
                         <span>Total: <%= format_int(entry.tokens.total_tokens) %></span>
@@ -233,9 +252,13 @@ defmodule SymphonyElixirWeb.DashboardLive do
                 <thead>
                   <tr>
                     <th>Issue</th>
+                    <th>Adapter / phase</th>
+                    <th>Status</th>
                     <th>Attempt</th>
                     <th>Due at</th>
-                    <th>Error</th>
+                    <th>Model / run</th>
+                    <th>Workspace / log</th>
+                    <th>Reason</th>
                   </tr>
                 </thead>
                 <tbody>
@@ -243,12 +266,36 @@ defmodule SymphonyElixirWeb.DashboardLive do
                     <td>
                       <div class="issue-stack">
                         <span class="issue-id"><%= entry.issue_identifier %></span>
+                        <span class="muted mono"><%= entry.issue_id %></span>
                         <a class="issue-link" href={"/api/v1/#{entry.issue_identifier}"}>JSON details</a>
                       </div>
                     </td>
+                    <td>
+                      <div class="detail-stack">
+                        <span><%= text_or_na(entry.runtime_adapter) %></span>
+                        <span class="muted"><%= text_or_na(entry.phase) %></span>
+                      </div>
+                    </td>
+                    <td>
+                      <span class={state_badge_class(entry.status)}>
+                        <%= text_or_na(entry.status) %>
+                      </span>
+                    </td>
                     <td><%= entry.attempt %></td>
                     <td class="mono"><%= entry.due_at || "n/a" %></td>
-                    <td><%= entry.error || "n/a" %></td>
+                    <td>
+                      <div class="detail-stack">
+                        <span class="mono"><%= text_or_na(entry.model_id) %></span>
+                        <span class="muted mono"><%= text_or_na(entry.run_id) %></span>
+                      </div>
+                    </td>
+                    <td>
+                      <div class="detail-stack">
+                        <span class="mono"><%= text_or_na(entry.workspace_path) %></span>
+                        <span class="muted mono"><%= text_or_na(log_reference_path(entry)) %></span>
+                      </div>
+                    </td>
+                    <td><%= text_or_na(entry_reason(entry) || entry.error) %></td>
                   </tr>
                 </tbody>
               </table>
@@ -319,6 +366,26 @@ defmodule SymphonyElixirWeb.DashboardLive do
   end
 
   defp format_int(_value), do: "n/a"
+
+  defp text_or_na(value) when is_binary(value) do
+    case String.trim(value) do
+      "" -> "n/a"
+      trimmed -> trimmed
+    end
+  end
+
+  defp text_or_na(nil), do: "n/a"
+  defp text_or_na(value), do: to_string(value)
+
+  defp entry_reason(entry) when is_map(entry) do
+    Map.get(entry, :timeout_reason) || Map.get(entry, :failure_reason)
+  end
+
+  defp entry_reason(_entry), do: nil
+
+  defp log_reference_path(%{log_reference: %{path: path}}), do: path
+  defp log_reference_path(%{log_reference: %{"path" => path}}), do: path
+  defp log_reference_path(_entry), do: nil
 
   defp state_badge_class(state) do
     base = "state-badge"

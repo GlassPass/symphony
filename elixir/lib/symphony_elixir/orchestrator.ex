@@ -14,6 +14,16 @@ defmodule SymphonyElixir.Orchestrator do
   @failure_retry_base_ms 10_000
   # Slightly above the dashboard render interval so "checking now…" can render.
   @poll_transition_render_delay_ms 20
+  @phase_by_state %{
+    "planning" => "planning",
+    "ready for work" => "implementation",
+    "todo" => "implementation",
+    "in progress" => "implementation",
+    "rework" => "rework",
+    "human review" => "human_review",
+    "in review" => "review",
+    "pending deployment" => "deployment"
+  }
   @empty_codex_totals %{
     input_tokens: 0,
     output_tokens: 0,
@@ -128,47 +138,7 @@ defmodule SymphonyElixir.Orchestrator do
         {:noreply, state}
 
       issue_id ->
-        {running_entry, state} = pop_running_entry(state, issue_id)
-        state = record_session_completion_totals(state, running_entry)
-        session_id = running_entry_session_id(running_entry)
-
-        state =
-          case reason do
-            :normal ->
-              Logger.info("Agent task completed for issue_id=#{issue_id} session_id=#{session_id}; scheduling active-state continuation check")
-
-              state
-              |> complete_issue(issue_id)
-              |> schedule_issue_retry(issue_id, 1, %{
-                identifier: running_entry.identifier,
-                delay_type: :continuation,
-                worker_host: Map.get(running_entry, :worker_host),
-                workspace_path: Map.get(running_entry, :workspace_path),
-                runtime_adapter: Map.get(running_entry, :runtime_adapter),
-                model_id: Map.get(running_entry, :model_id),
-                log_path: Map.get(running_entry, :log_path)
-              })
-
-            _ ->
-              Logger.warning("Agent task exited for issue_id=#{issue_id} session_id=#{session_id} reason=#{inspect(reason)}; scheduling retry")
-
-              next_attempt = next_retry_attempt_from_running(running_entry)
-
-              schedule_issue_retry(state, issue_id, next_attempt, %{
-                identifier: running_entry.identifier,
-                error: "agent exited: #{inspect(reason)}",
-                worker_host: Map.get(running_entry, :worker_host),
-                workspace_path: Map.get(running_entry, :workspace_path),
-                runtime_adapter: Map.get(running_entry, :runtime_adapter),
-                model_id: Map.get(running_entry, :model_id),
-                log_path: Map.get(running_entry, :log_path),
-                exit_code: Map.get(running_entry, :exit_code),
-                duration_ms: Map.get(running_entry, :duration_ms)
-              })
-          end
-
-        Logger.info("Agent task finished for issue_id=#{issue_id} session_id=#{session_id} reason=#{inspect(reason)}")
-
+        state = process_agent_down(state, issue_id, reason)
         notify_dashboard()
         {:noreply, state}
     end
@@ -231,6 +201,46 @@ defmodule SymphonyElixir.Orchestrator do
   def handle_info(msg, state) do
     Logger.debug("Orchestrator ignored message: #{inspect(msg)}")
     {:noreply, state}
+  end
+
+  defp process_agent_down(state, issue_id, reason) do
+    {running_entry, state} = pop_running_entry(state, issue_id)
+    state = record_session_completion_totals(state, running_entry)
+    session_id = running_entry_session_id(running_entry)
+
+    state = schedule_agent_down_retry(state, issue_id, running_entry, reason, session_id)
+
+    Logger.info("Agent task finished for issue_id=#{issue_id} session_id=#{session_id} reason=#{inspect(reason)}")
+
+    state
+  end
+
+  defp schedule_agent_down_retry(state, issue_id, running_entry, :normal, session_id) do
+    Logger.info("Agent task completed for issue_id=#{issue_id} session_id=#{session_id}; scheduling active-state continuation check")
+
+    state
+    |> complete_issue(issue_id)
+    |> schedule_issue_retry(
+      issue_id,
+      1,
+      retry_metadata_from_running(running_entry, %{delay_type: :continuation})
+    )
+  end
+
+  defp schedule_agent_down_retry(state, issue_id, running_entry, reason, session_id) do
+    Logger.warning("Agent task exited for issue_id=#{issue_id} session_id=#{session_id} reason=#{inspect(reason)}; scheduling retry")
+
+    error = "agent exited: #{inspect(reason)}"
+
+    schedule_issue_retry(
+      state,
+      issue_id,
+      next_retry_attempt_from_running(running_entry),
+      retry_metadata_from_running(running_entry, %{
+        error: error,
+        failure_reason: Map.get(running_entry, :failure_reason) || error
+      })
+    )
   end
 
   defp maybe_dispatch(%State{} = state) do
@@ -515,7 +525,12 @@ defmodule SymphonyElixir.Orchestrator do
         runtime_adapter: Map.get(running_entry, :runtime_adapter),
         model_id: Map.get(running_entry, :model_id),
         log_path: Map.get(running_entry, :log_path),
-        duration_ms: elapsed_ms
+        duration_ms: elapsed_ms,
+        session_id: Map.get(running_entry, :session_id),
+        phase: Map.get(running_entry, :phase) || runtime_phase_for_issue(Map.get(running_entry, :issue)),
+        routing: Map.get(running_entry, :routing) || issue_routing_payload(Map.get(running_entry, :issue), Config.settings!()),
+        failure_reason: Map.get(running_entry, :failure_reason),
+        timeout_reason: Map.get(running_entry, :timeout_reason) || "stalled for #{elapsed_ms}ms without runtime activity"
       })
     else
       state
@@ -744,6 +759,8 @@ defmodule SymphonyElixir.Orchestrator do
             worker_host: worker_host,
             workspace_path: nil,
             runtime_adapter: Config.runtime_adapter(),
+            phase: runtime_phase_for_issue(issue),
+            status: "queued",
             session_id: nil,
             last_codex_message: nil,
             last_codex_timestamp: nil,
@@ -763,6 +780,8 @@ defmodule SymphonyElixir.Orchestrator do
             droid_argv: nil,
             execution_identity: nil,
             branch: nil,
+            failure_reason: nil,
+            timeout_reason: nil,
             turn_count: 0,
             retry_attempt: normalize_retry_attempt(attempt),
             started_at: DateTime.utc_now()
@@ -783,7 +802,11 @@ defmodule SymphonyElixir.Orchestrator do
           identifier: issue.identifier,
           error: "failed to spawn agent: #{inspect(reason)}",
           worker_host: worker_host,
-          runtime_adapter: Config.runtime_adapter()
+          runtime_adapter: Config.runtime_adapter(),
+          phase: runtime_phase_for_issue(issue),
+          routing: issue_routing_payload(issue, Config.settings!()),
+          failure_reason: "failed to spawn agent: #{inspect(reason)}",
+          timeout_reason: nil
         })
     end
   end
@@ -833,6 +856,12 @@ defmodule SymphonyElixir.Orchestrator do
     log_path = pick_retry_metadata(previous_retry, metadata, :log_path)
     exit_code = pick_retry_metadata(previous_retry, metadata, :exit_code)
     duration_ms = pick_retry_metadata(previous_retry, metadata, :duration_ms)
+    session_id = pick_retry_metadata(previous_retry, metadata, :session_id)
+    phase = pick_retry_metadata(previous_retry, metadata, :phase)
+    routing = pick_retry_metadata(previous_retry, metadata, :routing)
+    failure_reason = pick_retry_metadata(previous_retry, metadata, :failure_reason)
+    timeout_reason = pick_retry_metadata(previous_retry, metadata, :timeout_reason)
+    status = retry_status_from_reason(error, failure_reason, timeout_reason)
 
     if is_reference(old_timer) do
       Process.cancel_timer(old_timer)
@@ -860,7 +889,13 @@ defmodule SymphonyElixir.Orchestrator do
             model_id: model_id,
             log_path: log_path,
             exit_code: exit_code,
-            duration_ms: duration_ms
+            duration_ms: duration_ms,
+            session_id: session_id,
+            phase: phase,
+            routing: routing,
+            failure_reason: failure_reason,
+            timeout_reason: timeout_reason,
+            status: status
           })
     }
   end
@@ -877,7 +912,13 @@ defmodule SymphonyElixir.Orchestrator do
           model_id: Map.get(retry_entry, :model_id),
           log_path: Map.get(retry_entry, :log_path),
           exit_code: Map.get(retry_entry, :exit_code),
-          duration_ms: Map.get(retry_entry, :duration_ms)
+          duration_ms: Map.get(retry_entry, :duration_ms),
+          session_id: Map.get(retry_entry, :session_id),
+          phase: Map.get(retry_entry, :phase),
+          routing: Map.get(retry_entry, :routing),
+          failure_reason: Map.get(retry_entry, :failure_reason),
+          timeout_reason: Map.get(retry_entry, :timeout_reason),
+          status: Map.get(retry_entry, :status)
         }
 
         {:ok, attempt, metadata, %{state | retry_attempts: Map.delete(state.retry_attempts, issue_id)}}
@@ -1009,6 +1050,27 @@ defmodule SymphonyElixir.Orchestrator do
     end
   end
 
+  defp retry_metadata_from_running(running_entry, overrides) do
+    Map.merge(
+      %{
+        identifier: running_entry.identifier,
+        worker_host: Map.get(running_entry, :worker_host),
+        workspace_path: Map.get(running_entry, :workspace_path),
+        runtime_adapter: Map.get(running_entry, :runtime_adapter),
+        model_id: Map.get(running_entry, :model_id),
+        log_path: Map.get(running_entry, :log_path),
+        exit_code: Map.get(running_entry, :exit_code),
+        duration_ms: Map.get(running_entry, :duration_ms),
+        session_id: Map.get(running_entry, :session_id),
+        phase: Map.get(running_entry, :phase) || runtime_phase_for_issue(Map.get(running_entry, :issue)),
+        routing: Map.get(running_entry, :routing) || issue_routing_payload(Map.get(running_entry, :issue), Config.settings!()),
+        failure_reason: Map.get(running_entry, :failure_reason),
+        timeout_reason: Map.get(running_entry, :timeout_reason)
+      },
+      overrides
+    )
+  end
+
   defp pick_retry_identifier(issue_id, previous_retry, metadata) do
     metadata[:identifier] || Map.get(previous_retry, :identifier) || issue_id
   end
@@ -1032,6 +1094,27 @@ defmodule SymphonyElixir.Orchestrator do
   defp pick_retry_metadata(previous_retry, metadata, key) do
     metadata[key] || Map.get(previous_retry, key)
   end
+
+  defp retry_status_from_reason(error, failure_reason, timeout_reason) do
+    if present_string?(timeout_reason) or timeout_error?(error) do
+      "timed_out"
+    else
+      retry_failure_status(error, failure_reason)
+    end
+  end
+
+  defp retry_failure_status(error, _failure_reason) when is_binary(error), do: "failed"
+  defp retry_failure_status(_error, failure_reason) when is_binary(failure_reason), do: "failed"
+  defp retry_failure_status(_error, _failure_reason), do: "queued"
+
+  defp timeout_error?(error) when is_binary(error) do
+    normalized = String.downcase(error)
+
+    String.contains?(normalized, "timeout") or String.contains?(normalized, "timed out") or
+      String.contains?(normalized, "stalled")
+  end
+
+  defp timeout_error?(_error), do: false
 
   defp maybe_put_runtime_value(running_entry, _key, nil), do: running_entry
 
@@ -1181,6 +1264,8 @@ defmodule SymphonyElixir.Orchestrator do
           identifier: metadata.identifier,
           state: metadata.issue.state,
           runtime_adapter: Map.get(metadata, :runtime_adapter) || config.runtime.adapter,
+          phase: Map.get(metadata, :phase) || runtime_phase_for_issue(Map.get(metadata, :issue)),
+          status: Map.get(metadata, :status),
           worker_host: Map.get(metadata, :worker_host),
           workspace_path: Map.get(metadata, :workspace_path),
           session_id: metadata.session_id,
@@ -1201,6 +1286,8 @@ defmodule SymphonyElixir.Orchestrator do
           droid_argv: Map.get(metadata, :droid_argv),
           execution_identity: Map.get(metadata, :execution_identity),
           branch: Map.get(metadata, :branch),
+          failure_reason: Map.get(metadata, :failure_reason),
+          timeout_reason: Map.get(metadata, :timeout_reason),
           routing: issue_routing_payload(metadata.issue, config),
           runtime_seconds: running_seconds(metadata.started_at, now)
         }
@@ -1221,7 +1308,13 @@ defmodule SymphonyElixir.Orchestrator do
           model_id: Map.get(retry, :model_id),
           log_path: Map.get(retry, :log_path),
           exit_code: Map.get(retry, :exit_code),
-          duration_ms: Map.get(retry, :duration_ms)
+          duration_ms: Map.get(retry, :duration_ms),
+          session_id: Map.get(retry, :session_id),
+          phase: Map.get(retry, :phase),
+          status: Map.get(retry, :status),
+          routing: Map.get(retry, :routing),
+          failure_reason: Map.get(retry, :failure_reason),
+          timeout_reason: Map.get(retry, :timeout_reason)
         }
       end)
 
@@ -1303,6 +1396,25 @@ defmodule SymphonyElixir.Orchestrator do
   end
 
   defp issue_routing_payload(_issue, _config), do: nil
+
+  defp runtime_phase_for_issue(%Issue{state: state}) when is_binary(state) do
+    normalized =
+      state
+      |> String.downcase()
+      |> String.trim()
+
+    Map.get(@phase_by_state, normalized) || fallback_runtime_phase(normalized)
+  end
+
+  defp runtime_phase_for_issue(_issue), do: "runtime"
+
+  defp fallback_runtime_phase(""), do: "runtime"
+
+  defp fallback_runtime_phase(state) do
+    state
+    |> String.replace(~r/[^a-z0-9]+/, "_")
+    |> String.trim("_")
+  end
 
   defp poll_error_payload(nil, _last_poll_error_at), do: nil
 
@@ -1401,6 +1513,10 @@ defmodule SymphonyElixir.Orchestrator do
         droid_argv: runtime_metadata_value(running_entry, runtime_metadata, :droid_argv),
         execution_identity: runtime_metadata_value(running_entry, runtime_metadata, :execution_identity),
         branch: runtime_metadata_value(running_entry, runtime_metadata, :branch),
+        phase: runtime_metadata_value(running_entry, runtime_metadata, :phase),
+        status: runtime_metadata_value(running_entry, runtime_metadata, :status),
+        failure_reason: runtime_metadata_value(running_entry, runtime_metadata, :failure_reason),
+        timeout_reason: runtime_metadata_value(running_entry, runtime_metadata, :timeout_reason),
         turn_count: turn_count_for_update(turn_count, running_entry.session_id, update)
       }),
       token_delta
@@ -1466,7 +1582,11 @@ defmodule SymphonyElixir.Orchestrator do
       droid_command: metadata_value(update, [:droid_command, "droid_command"]),
       droid_argv: metadata_value(update, [:droid_argv, "droid_argv"]),
       execution_identity: metadata_value(update, [:execution_identity, "execution_identity"]),
-      branch: metadata_value(update, [:branch, "branch"])
+      branch: metadata_value(update, [:branch, "branch"]),
+      phase: metadata_value(update, [:phase, "phase"]),
+      status: runtime_status_for_update(update),
+      failure_reason: failure_reason_for_update(update),
+      timeout_reason: timeout_reason_for_update(update)
     }
   end
 
@@ -1485,6 +1605,72 @@ defmodule SymphonyElixir.Orchestrator do
       end
     end)
   end
+
+  defp runtime_status_for_update(update) when is_map(update) do
+    metadata_value(update, [:status, "status"])
+    |> present_string_or(fn ->
+      case Map.get(update, :event) || Map.get(update, "event") do
+        event when event in [:turn_timed_out, "turn_timed_out"] -> "timed_out"
+        event when event in [:session_started, "session_started", :notification, "notification"] -> "running"
+        event when event in [:turn_completed, "turn_completed"] -> "completed"
+        event when event in [:turn_failed, "turn_failed", :malformed, "malformed", :startup_failed, "startup_failed"] -> "failed"
+        event when event in [:turn_ended_with_error, "turn_ended_with_error", :turn_cancelled, "turn_cancelled"] -> "failed"
+        _ -> nil
+      end
+    end)
+  end
+
+  defp failure_reason_for_update(update) when is_map(update) do
+    metadata_value(update, [:failure_reason, "failure_reason"])
+    |> reason_to_string()
+    |> present_string_or(fn ->
+      case Map.get(update, :event) || Map.get(update, "event") do
+        event
+        when event in [
+               :turn_failed,
+               "turn_failed",
+               :malformed,
+               "malformed",
+               :startup_failed,
+               "startup_failed",
+               :turn_ended_with_error,
+               "turn_ended_with_error",
+               :turn_cancelled,
+               "turn_cancelled"
+             ] ->
+          update
+          |> metadata_value([:reason, "reason"])
+          |> reason_to_string()
+
+        _ ->
+          nil
+      end
+    end)
+  end
+
+  defp timeout_reason_for_update(update) when is_map(update) do
+    metadata_value(update, [:timeout_reason, "timeout_reason"])
+    |> reason_to_string()
+    |> present_string_or(fn ->
+      case Map.get(update, :event) || Map.get(update, "event") do
+        event when event in [:turn_timed_out, "turn_timed_out"] ->
+          update
+          |> metadata_value([:reason, "reason"])
+          |> reason_to_string()
+
+        _ ->
+          nil
+      end
+    end)
+  end
+
+  defp present_string_or(value, fallback) when is_function(fallback, 0) do
+    if present_string?(value), do: value, else: fallback.()
+  end
+
+  defp reason_to_string(nil), do: nil
+  defp reason_to_string(reason) when is_binary(reason), do: reason
+  defp reason_to_string(reason), do: inspect(reason)
 
   defp schedule_tick(%State{} = state, delay_ms) when is_integer(delay_ms) and delay_ms >= 0 do
     if is_reference(state.tick_timer_ref) do

@@ -728,7 +728,20 @@ defmodule SymphonyElixir.OrchestratorStatusTest do
       timer_ref: nil,
       due_at_ms: System.monotonic_time(:millisecond) + 5_000,
       identifier: "MT-500",
-      error: "agent exited: :boom"
+      error: "agent exited: :boom",
+      session_id: "droid-MT-500-run",
+      runtime_adapter: "droid",
+      model_id: "custom:CLIProxyAPI-Codex-GPT-5.5-0",
+      workspace_path: "/Users/gp-agent/Code/glasspass-workspaces/MT-500",
+      log_path: "/Users/gp-agent/Code/glasspass-workspaces/MT-500/.symphony/droid/droid-MT-500-run.log",
+      phase: "implementation",
+      routing: %{
+        assigned_to_worker: true,
+        assignee_id: nil,
+        delegate_id: "agent-1",
+        mode: "delegate",
+        source: "linear_delegate_polling"
+      }
     }
 
     initial_state = :sys.get_state(pid)
@@ -744,7 +757,20 @@ defmodule SymphonyElixir.OrchestratorStatusTest do
                attempt: 2,
                due_in_ms: due_in_ms,
                identifier: "MT-500",
-               error: "agent exited: :boom"
+               error: "agent exited: :boom",
+               session_id: "droid-MT-500-run",
+               runtime_adapter: "droid",
+               model_id: "custom:CLIProxyAPI-Codex-GPT-5.5-0",
+               workspace_path: "/Users/gp-agent/Code/glasspass-workspaces/MT-500",
+               log_path: "/Users/gp-agent/Code/glasspass-workspaces/MT-500/.symphony/droid/droid-MT-500-run.log",
+               phase: "implementation",
+               routing: %{
+                 assigned_to_worker: true,
+                 assignee_id: nil,
+                 delegate_id: "agent-1",
+                 mode: "delegate",
+                 source: "linear_delegate_polling"
+               }
              }
            ] = snapshot.retrying
 

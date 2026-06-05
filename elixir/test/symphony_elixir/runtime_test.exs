@@ -523,9 +523,12 @@ defmodule SymphonyElixir.RuntimeTest do
         identifier: identifier,
         issue: %Issue{id: issue_id, identifier: identifier, state: "In Progress"},
         runtime_adapter: adapter,
+        phase: "implementation",
         worker_host: "worker-01",
         workspace_path: "/tmp/#{identifier}",
         session_id: "#{adapter}-session",
+        model_id: if(adapter == "droid", do: "custom:CLIProxyAPI-Codex-GPT-5.5-0", else: nil),
+        log_path: "/tmp/#{identifier}/.symphony/#{adapter}.log",
         codex_app_server_pid: nil,
         codex_input_tokens: 0,
         codex_output_tokens: 0,
@@ -566,10 +569,21 @@ defmodule SymphonyElixir.RuntimeTest do
       assert Map.has_key?(entry, :issue_identifier)
       assert Map.has_key?(entry, :workspace_path)
       assert Map.has_key?(entry, :session_id)
+      assert Map.has_key?(entry, :run_id)
+      assert Map.has_key?(entry, :phase)
+      assert Map.has_key?(entry, :status)
+      assert Map.has_key?(entry, :model_id)
+      assert Map.has_key?(entry, :log_reference)
+      assert Map.has_key?(entry, :failure_reason)
+      assert Map.has_key?(entry, :timeout_reason)
       assert Map.has_key?(entry, :turn_count)
       assert Map.has_key?(entry, :started_at)
       assert Map.has_key?(entry, :last_event_at)
       assert Map.has_key?(entry, :last_event)
+      assert entry.status == "running"
+      assert entry.phase == "implementation"
+      assert entry.run_id == entry.session_id
+      assert entry.log_reference.path == "/tmp/#{entry.issue_identifier}/.symphony/#{entry.runtime_adapter}.log"
     end
   end
 

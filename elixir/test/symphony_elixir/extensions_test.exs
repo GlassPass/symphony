@@ -348,15 +348,33 @@ defmodule SymphonyElixir.ExtensionsTest do
                  "issue_id" => "issue-http",
                  "issue_identifier" => "MT-HTTP",
                  "state" => "In Progress",
+                 "phase" => "implementation",
+                 "status" => "running",
                  "runtime_adapter" => "codex",
+                 "model_id" => "custom:CLIProxyAPI-Codex-GPT-5.5-0",
                  "worker_host" => nil,
-                 "workspace_path" => nil,
+                 "workspace_path" => "/tmp/symphony/MT-HTTP",
                  "session_id" => "thread-http",
+                 "run_id" => "thread-http",
                  "turn_count" => 7,
                  "last_event" => "notification",
                  "last_message" => "rendered",
                  "started_at" => state_payload["running"] |> List.first() |> Map.fetch!("started_at"),
                  "last_event_at" => nil,
+                 "failure_reason" => nil,
+                 "timeout_reason" => nil,
+                 "log_path" => "/tmp/symphony/MT-HTTP/.symphony/droid/thread-http.log",
+                 "log_reference" => %{
+                   "label" => "runtime log",
+                   "path" => "/tmp/symphony/MT-HTTP/.symphony/droid/thread-http.log",
+                   "url" => nil
+                 },
+                 "exit_code" => nil,
+                 "duration_ms" => nil,
+                 "droid_command" => nil,
+                 "droid_argv" => nil,
+                 "execution_identity" => nil,
+                 "branch" => nil,
                  "routing" => %{
                    "assigned_to_worker" => true,
                    "assignee_id" => "human-1",
@@ -373,10 +391,36 @@ defmodule SymphonyElixir.ExtensionsTest do
                  "issue_identifier" => "MT-RETRY",
                  "attempt" => 2,
                  "due_at" => state_payload["retrying"] |> List.first() |> Map.fetch!("due_at"),
-                 "error" => "boom",
-                 "runtime_adapter" => "codex",
+                 "error" => "droid timed out after 25ms",
+                 "phase" => "qa",
+                 "status" => "timed_out",
+                 "runtime_adapter" => "droid",
+                 "model_id" => "custom:CLIProxyAPI-Codex-GPT-5.5-0",
+                 "session_id" => "droid-retry-run",
+                 "run_id" => "droid-retry-run",
                  "worker_host" => nil,
-                 "workspace_path" => nil
+                 "workspace_path" => "/tmp/symphony/MT-RETRY",
+                 "failure_reason" => nil,
+                 "timeout_reason" => "droid timed out after 25ms",
+                 "log_path" => "/tmp/symphony/MT-RETRY/.symphony/droid/droid-retry-run.log",
+                 "log_reference" => %{
+                   "label" => "runtime log",
+                   "path" => "/tmp/symphony/MT-RETRY/.symphony/droid/droid-retry-run.log",
+                   "url" => nil
+                 },
+                 "exit_code" => nil,
+                 "duration_ms" => 25,
+                 "routing" => %{
+                   "assigned_to_worker" => true,
+                   "assignee_id" => nil,
+                   "delegate_id" => "agent-1",
+                   "mode" => "delegate",
+                   "source" => "linear_delegate_polling"
+                 },
+                 "droid_command" => nil,
+                 "droid_argv" => nil,
+                 "execution_identity" => nil,
+                 "branch" => nil
                }
              ],
              "codex_totals" => %{
@@ -411,6 +455,9 @@ defmodule SymphonyElixir.ExtensionsTest do
                "workflow_path" => Workflow.workflow_file_path(),
                "runtime_adapter" => "codex",
                "codex_command" => "codex app-server",
+               "droid_command" => "droid",
+               "droid_model" => "custom:CLIProxyAPI-Codex-GPT-5.5-0",
+               "droid_auto" => "medium",
                "worker_ssh_hosts" => ["gp-agent@localhost"],
                "branch" => "factory/symphony-clean-worktree-delegate-polling",
                "commit" => "0b1392cb2fd6a1f78a067c11d71e4a56651b784c"
@@ -424,23 +471,52 @@ defmodule SymphonyElixir.ExtensionsTest do
     assert issue_payload == %{
              "issue_identifier" => "MT-HTTP",
              "issue_id" => "issue-http",
+             "run_id" => "thread-http",
+             "phase" => "implementation",
              "status" => "running",
+             "runtime_adapter" => "codex",
+             "model_id" => "custom:CLIProxyAPI-Codex-GPT-5.5-0",
              "workspace" => %{
-               "path" => Path.join(Config.settings!().workspace.root, "MT-HTTP"),
+               "path" => "/tmp/symphony/MT-HTTP",
                "host" => nil
              },
+             "log_reference" => %{
+               "label" => "runtime log",
+               "path" => "/tmp/symphony/MT-HTTP/.symphony/droid/thread-http.log",
+               "url" => nil
+             },
+             "failure_reason" => nil,
+             "timeout_reason" => nil,
              "attempts" => %{"restart_count" => 0, "current_retry_attempt" => 0},
              "running" => %{
                "worker_host" => nil,
-               "workspace_path" => nil,
+               "workspace_path" => "/tmp/symphony/MT-HTTP",
                "runtime_adapter" => "codex",
+               "phase" => "implementation",
+               "status" => "running",
+               "model_id" => "custom:CLIProxyAPI-Codex-GPT-5.5-0",
                "session_id" => "thread-http",
+               "run_id" => "thread-http",
                "turn_count" => 7,
                "state" => "In Progress",
                "started_at" => issue_payload["running"]["started_at"],
                "last_event" => "notification",
                "last_message" => "rendered",
                "last_event_at" => nil,
+               "failure_reason" => nil,
+               "timeout_reason" => nil,
+               "log_path" => "/tmp/symphony/MT-HTTP/.symphony/droid/thread-http.log",
+               "log_reference" => %{
+                 "label" => "runtime log",
+                 "path" => "/tmp/symphony/MT-HTTP/.symphony/droid/thread-http.log",
+                 "url" => nil
+               },
+               "exit_code" => nil,
+               "duration_ms" => nil,
+               "droid_command" => nil,
+               "droid_argv" => nil,
+               "execution_identity" => nil,
+               "branch" => nil,
                "routing" => %{
                  "assigned_to_worker" => true,
                  "assignee_id" => "human-1",
@@ -451,7 +527,15 @@ defmodule SymphonyElixir.ExtensionsTest do
                "tokens" => %{"input_tokens" => 4, "output_tokens" => 8, "total_tokens" => 12}
              },
              "retry" => nil,
-             "logs" => %{"codex_session_logs" => []},
+             "logs" => %{
+               "codex_session_logs" => [
+                 %{
+                   "label" => "runtime log",
+                   "path" => "/tmp/symphony/MT-HTTP/.symphony/droid/thread-http.log",
+                   "url" => nil
+                 }
+               ]
+             },
              "recent_events" => [],
              "last_error" => nil,
              "tracked" => %{}
@@ -459,7 +543,20 @@ defmodule SymphonyElixir.ExtensionsTest do
 
     conn = get(build_conn(), "/api/v1/MT-RETRY")
 
-    assert %{"status" => "retrying", "retry" => %{"attempt" => 2, "error" => "boom"}} =
+    assert %{
+             "status" => "timed_out",
+             "phase" => "qa",
+             "run_id" => "droid-retry-run",
+             "timeout_reason" => "droid timed out after 25ms",
+             "retry" => %{
+               "attempt" => 2,
+               "status" => "timed_out",
+               "error" => "droid timed out after 25ms",
+               "log_reference" => %{
+                 "path" => "/tmp/symphony/MT-RETRY/.symphony/droid/droid-retry-run.log"
+               }
+             }
+           } =
              json_response(conn, 200)
 
     conn = get(build_conn(), "/api/v1/MT-MISSING")
@@ -595,6 +692,14 @@ defmodule SymphonyElixir.ExtensionsTest do
     assert html =~ "Offline"
     assert html =~ "Copy ID"
     assert html =~ "Codex update"
+    assert html =~ "Adapter / phase"
+    assert html =~ "codex"
+    assert html =~ "implementation"
+    assert html =~ "custom:CLIProxyAPI-Codex-GPT-5.5-0"
+    assert html =~ "thread-http"
+    assert html =~ "/tmp/symphony/MT-HTTP"
+    assert html =~ "droid timed out after 25ms"
+    assert html =~ "/tmp/symphony/MT-RETRY/.symphony/droid/droid-retry-run.log"
     assert html =~ "Polling"
     assert html =~ "linear_delegate_polling"
     assert html =~ "gp-agent@localhost"
@@ -741,9 +846,13 @@ defmodule SymphonyElixir.ExtensionsTest do
           issue_id: "issue-http",
           identifier: "MT-HTTP",
           state: "In Progress",
+          phase: "implementation",
           runtime_adapter: "codex",
+          model_id: "custom:CLIProxyAPI-Codex-GPT-5.5-0",
+          workspace_path: "/tmp/symphony/MT-HTTP",
           session_id: "thread-http",
           turn_count: 7,
+          log_path: "/tmp/symphony/MT-HTTP/.symphony/droid/thread-http.log",
           codex_app_server_pid: nil,
           last_codex_message: "rendered",
           last_codex_timestamp: nil,
@@ -767,8 +876,21 @@ defmodule SymphonyElixir.ExtensionsTest do
           identifier: "MT-RETRY",
           attempt: 2,
           due_in_ms: 2_000,
-          error: "boom",
-          runtime_adapter: "codex"
+          error: "droid timed out after 25ms",
+          phase: "qa",
+          runtime_adapter: "droid",
+          model_id: "custom:CLIProxyAPI-Codex-GPT-5.5-0",
+          session_id: "droid-retry-run",
+          workspace_path: "/tmp/symphony/MT-RETRY",
+          log_path: "/tmp/symphony/MT-RETRY/.symphony/droid/droid-retry-run.log",
+          duration_ms: 25,
+          routing: %{
+            assigned_to_worker: true,
+            assignee_id: nil,
+            delegate_id: "agent-1",
+            mode: "delegate",
+            source: "linear_delegate_polling"
+          }
         }
       ],
       codex_totals: %{input_tokens: 4, output_tokens: 8, total_tokens: 12, seconds_running: 42.5},
@@ -798,6 +920,9 @@ defmodule SymphonyElixir.ExtensionsTest do
         workflow_path: Workflow.workflow_file_path(),
         runtime_adapter: "codex",
         codex_command: "codex app-server",
+        droid_command: "droid",
+        droid_model: "custom:CLIProxyAPI-Codex-GPT-5.5-0",
+        droid_auto: "medium",
         worker_ssh_hosts: ["gp-agent@localhost"],
         branch: "factory/symphony-clean-worktree-delegate-polling",
         commit: "0b1392cb2fd6a1f78a067c11d71e4a56651b784c"
