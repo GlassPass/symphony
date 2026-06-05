@@ -592,6 +592,12 @@ defmodule SymphonyElixir.CoreTest do
       ref: ref,
       identifier: "MT-559",
       retry_attempt: 2,
+      worker_host: "gp-agent@localhost",
+      workspace_path: "/Users/gp-agent/Code/glasspass-workspaces/MT-559",
+      runtime_adapter: "droid",
+      model_id: "custom:CLIProxyAPI-Codex-GPT-5.5-0",
+      log_path: "/Users/gp-agent/Code/glasspass-workspaces/MT-559/.symphony/droid/MT-559.log",
+      duration_ms: 1234,
       issue: %Issue{id: issue_id, identifier: "MT-559", state: "In Progress"},
       started_at: DateTime.utc_now()
     }
@@ -607,7 +613,18 @@ defmodule SymphonyElixir.CoreTest do
     Process.sleep(50)
     state = :sys.get_state(pid)
 
-    assert %{attempt: 3, due_at_ms: due_at_ms, identifier: "MT-559", error: "agent exited: :boom"} =
+    assert %{
+             attempt: 3,
+             due_at_ms: due_at_ms,
+             identifier: "MT-559",
+             error: "agent exited: :boom",
+             worker_host: "gp-agent@localhost",
+             workspace_path: "/Users/gp-agent/Code/glasspass-workspaces/MT-559",
+             runtime_adapter: "droid",
+             model_id: "custom:CLIProxyAPI-Codex-GPT-5.5-0",
+             log_path: "/Users/gp-agent/Code/glasspass-workspaces/MT-559/.symphony/droid/MT-559.log",
+             duration_ms: 1234
+           } =
              state.retry_attempts[issue_id]
 
     assert_due_in_range(due_at_ms, 39_500, 40_500)

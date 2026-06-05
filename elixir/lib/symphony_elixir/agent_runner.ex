@@ -108,6 +108,7 @@ defmodule SymphonyElixir.AgentRunner do
              app_session,
              prompt,
              issue,
+             attempt: Keyword.get(opts, :attempt, 1),
              on_message: runtime_message_handler(codex_update_recipient, issue)
            ) do
       Logger.info("Completed agent run for #{issue_context(issue)} session_id=#{turn_session[:session_id]} workspace=#{workspace} turn=#{turn_number}/#{max_turns}")

@@ -1,60 +1,544 @@
 defmodule SymphonyElixir.Runtime.Droid do
   @moduledoc false
 
+  require Logger
+
+  alias SymphonyElixir.{Config, PathSafety, SSH}
+
+  @port_line_bytes 1_048_576
+  @identity_marker "__SYMPHONY_DROID_IDENTITY__"
+  @branch_marker "__SYMPHONY_DROID_BRANCH__"
+  @exit_marker "__SYMPHONY_DROID_EXIT__"
+
   @type session :: %{
           runtime_adapter: String.t(),
           workspace: Path.t(),
-          worker_host: String.t() | nil
+          worker_host: String.t() | nil,
+          session_root_id: String.t()
         }
 
   @spec start_session(Path.t(), keyword()) :: {:ok, session()} | {:error, term()}
   def start_session(workspace, opts \\ []) do
-    if is_binary(workspace) do
+    worker_host = Keyword.get(opts, :worker_host)
+
+    with {:ok, expanded_workspace} <- validate_workspace_cwd(workspace, worker_host) do
       {:ok,
        %{
          runtime_adapter: "droid",
-         workspace: workspace,
-         worker_host: Keyword.get(opts, :worker_host)
+         workspace: expanded_workspace,
+         worker_host: worker_host,
+         session_root_id: "droid-root-#{System.unique_integer([:positive])}"
        }}
-    else
-      {:error, {:invalid_runtime_workspace, workspace}}
     end
   end
 
   @spec run_turn(session(), String.t(), map(), keyword()) :: {:ok, map()} | {:error, term()}
-  def run_turn(%{workspace: workspace} = session, _prompt, issue, opts \\ []) do
+  def run_turn(session, prompt, issue, opts \\ []) do
     on_message = Keyword.get(opts, :on_message, &default_on_message/1)
     session_id = droid_session_id(issue)
+    attempt = Keyword.get(opts, :attempt, 1)
 
-    metadata = %{
-      event: :session_started,
-      timestamp: DateTime.utc_now(),
-      runtime_adapter: "droid",
-      session_id: session_id,
-      workspace_path: workspace,
-      worker_host: Map.get(session, :worker_host)
-    }
+    case Config.droid_runtime_settings() do
+      {:ok, settings} ->
+        run_droid_exec(session, settings, prompt, issue, attempt, session_id, on_message)
 
-    on_message.(metadata)
-
-    reason = {
-      :droid_runtime_not_implemented,
-      "Droid Exec adapter is provided by the dedicated Droid runtime feature"
-    }
-
-    on_message.(
-      Map.merge(metadata, %{
-        event: :turn_failed,
-        timestamp: DateTime.utc_now(),
-        reason: reason
-      })
-    )
-
-    {:error, reason}
+      {:error, reason} ->
+        metadata = base_metadata(session, issue, session_id, attempt, nil, nil, nil)
+        emit_message(on_message, :startup_failed, metadata, %{reason: reason})
+        {:error, reason}
+    end
   end
 
   @spec stop_session(session()) :: :ok
   def stop_session(_session), do: :ok
+
+  defp run_droid_exec(session, settings, prompt, issue, attempt, session_id, on_message) do
+    workspace = session.workspace
+    issue_identifier = issue_identifier(issue)
+    log_path = droid_log_path(workspace, issue_identifier, session_id)
+    argv = droid_argv(settings, workspace, prompt, issue_identifier, session_id)
+    argv_for_log = droid_argv(settings, workspace, :redacted_prompt, issue_identifier, session_id)
+    metadata = base_metadata(session, issue, session_id, attempt, settings, log_path, argv_for_log)
+
+    emit_message(on_message, :session_started, metadata, %{payload: %{argv: argv_for_log}})
+
+    Logger.info(
+      "Droid session started for issue_id=#{issue_id_for_log(issue)} issue_identifier=#{issue_identifier} session_id=#{session_id} worker_host=#{worker_host_for_log(session.worker_host)} model=#{settings.model}"
+    )
+
+    started_at_ms = System.monotonic_time(:millisecond)
+
+    case start_port(session, settings, argv, log_path, issue, session_id) do
+      {:ok, port} ->
+        await_completion(port, settings.turn_timeout_ms, "", started_at_ms, metadata, on_message)
+
+      {:error, reason} ->
+        emit_message(on_message, :startup_failed, metadata, %{reason: reason})
+        {:error, reason}
+    end
+  end
+
+  defp validate_workspace_cwd(workspace, nil) when is_binary(workspace) do
+    expanded_workspace = Path.expand(workspace)
+    expanded_root = Path.expand(Config.settings!().workspace.root)
+    expanded_root_prefix = expanded_root <> "/"
+
+    with {:ok, canonical_workspace} <- PathSafety.canonicalize(expanded_workspace),
+         {:ok, canonical_root} <- PathSafety.canonicalize(expanded_root) do
+      canonical_root_prefix = canonical_root <> "/"
+
+      cond do
+        canonical_workspace == canonical_root ->
+          {:error, {:invalid_workspace_cwd, :workspace_root, canonical_workspace}}
+
+        String.starts_with?(canonical_workspace <> "/", canonical_root_prefix) ->
+          {:ok, canonical_workspace}
+
+        String.starts_with?(expanded_workspace <> "/", expanded_root_prefix) ->
+          {:error, {:invalid_workspace_cwd, :symlink_escape, expanded_workspace, canonical_root}}
+
+        true ->
+          {:error, {:invalid_workspace_cwd, :outside_workspace_root, canonical_workspace, canonical_root}}
+      end
+    else
+      {:error, {:path_canonicalize_failed, path, reason}} ->
+        {:error, {:invalid_workspace_cwd, :path_unreadable, path, reason}}
+    end
+  end
+
+  defp validate_workspace_cwd(workspace, worker_host)
+       when is_binary(workspace) and is_binary(worker_host) do
+    cond do
+      String.trim(workspace) == "" ->
+        {:error, {:invalid_workspace_cwd, :empty_remote_workspace, worker_host}}
+
+      String.contains?(workspace, ["\n", "\r", <<0>>]) ->
+        {:error, {:invalid_workspace_cwd, :invalid_remote_workspace, worker_host, workspace}}
+
+      true ->
+        {:ok, workspace}
+    end
+  end
+
+  defp validate_workspace_cwd(workspace, _worker_host), do: {:error, {:invalid_runtime_workspace, workspace}}
+
+  defp start_port(%{workspace: workspace, worker_host: nil}, settings, argv, log_path, issue, session_id) do
+    with {:ok, executable} <- bash_executable() do
+      command = launch_script(workspace, settings, argv, log_path, issue, session_id)
+
+      port =
+        Port.open(
+          {:spawn_executable, String.to_charlist(executable)},
+          [
+            :binary,
+            :exit_status,
+            :stderr_to_stdout,
+            args: [~c"-lc", String.to_charlist(command)],
+            cd: String.to_charlist(workspace),
+            line: @port_line_bytes
+          ]
+        )
+
+      {:ok, port}
+    end
+  end
+
+  defp start_port(%{workspace: workspace, worker_host: worker_host}, settings, argv, log_path, issue, session_id)
+       when is_binary(worker_host) do
+    command = launch_script(workspace, settings, argv, log_path, issue, session_id)
+    SSH.start_port(worker_host, command, line: @port_line_bytes)
+  end
+
+  defp await_completion(port, timeout_ms, output, started_at_ms, metadata, on_message) do
+    receive do
+      {^port, {:data, {:eol, chunk}}} ->
+        await_completion(port, timeout_ms, output <> to_string(chunk) <> "\n", started_at_ms, metadata, on_message)
+
+      {^port, {:data, {:noeol, chunk}}} ->
+        await_completion(port, timeout_ms, output <> to_string(chunk), started_at_ms, metadata, on_message)
+
+      {^port, {:exit_status, status}} ->
+        duration_ms = System.monotonic_time(:millisecond) - started_at_ms
+        handle_exit_status(status, output, duration_ms, metadata, on_message)
+    after
+      timeout_ms ->
+        duration_ms = System.monotonic_time(:millisecond) - started_at_ms
+        stop_port(port)
+
+        reason = {:droid_timeout, timeout_ms}
+
+        emit_message(on_message, :turn_timed_out, metadata, %{
+          reason: reason,
+          duration_ms: duration_ms,
+          raw: output,
+          payload: %{timeout_ms: timeout_ms, duration_ms: duration_ms}
+        })
+
+        {:error, reason}
+    end
+  end
+
+  defp handle_exit_status(status, output, duration_ms, metadata, on_message) do
+    execution_identity = parse_execution_identity(output)
+    branch = parse_branch(output)
+    exit_code = parse_exit_code(output) || status
+
+    metadata =
+      metadata
+      |> Map.put(:duration_ms, duration_ms)
+      |> Map.put(:exit_code, exit_code)
+      |> maybe_put(:execution_identity, execution_identity)
+      |> maybe_put(:branch, branch)
+
+    if is_map(execution_identity) do
+      emit_message(on_message, :notification, metadata, %{
+        payload: %{
+          "method" => "droid/execution_identity",
+          "params" => execution_identity
+        }
+      })
+    end
+
+    if status != 0 do
+      reason = {:droid_exit_status, status}
+
+      emit_message(on_message, :turn_failed, metadata, %{
+        reason: reason,
+        raw: output,
+        payload: %{"error" => %{"message" => "droid exec exited #{status}"}, "raw" => output}
+      })
+
+      {:error, reason}
+    else
+      case normalize_droid_output(output, metadata) do
+        {:ok, normalized} ->
+          completed_metadata =
+            metadata
+            |> Map.put(:session_id, normalized.session_id)
+            |> maybe_put(:model_id, normalized.model_id)
+
+          emit_message(on_message, :turn_completed, completed_metadata, %{
+            payload: normalized.payload,
+            raw: normalized.raw,
+            usage: normalized.usage,
+            summary: normalized.summary,
+            structured_output: normalized.structured_output,
+            status: normalized.status
+          })
+
+          {:ok,
+           %{
+             result: normalized.structured_output,
+             summary: normalized.summary,
+             status: normalized.status,
+             session_id: normalized.session_id,
+             model_id: normalized.model_id,
+             usage: normalized.usage,
+             log_path: metadata.log_path,
+             exit_code: exit_code,
+             duration_ms: duration_ms,
+             execution_identity: execution_identity,
+             branch: branch
+           }}
+
+        {:error, reason} ->
+          emit_message(on_message, :malformed, metadata, %{
+            reason: reason,
+            raw: output,
+            payload: %{"error" => %{"message" => "invalid droid JSON output"}, "raw" => output}
+          })
+
+          emit_message(on_message, :turn_failed, metadata, %{reason: reason, raw: output})
+
+          {:error, reason}
+      end
+    end
+  end
+
+  defp droid_argv(settings, workspace, prompt, issue_identifier, session_id) do
+    base =
+      [
+        "exec",
+        "--cwd",
+        workspace,
+        "--output-format",
+        "json",
+        "--auto",
+        settings.auto,
+        "--model",
+        settings.model
+      ]
+
+    base
+    |> maybe_append_flag(settings.mission, "--mission")
+    |> maybe_append_model(settings.mission, "--worker-model", settings.worker_model)
+    |> maybe_append_model(settings.mission, "--validator-model", settings.validator_model)
+    |> maybe_append_model(settings.mission, "--spec-model", settings.spec_model)
+    |> Kernel.++(["--tag", "symphony"])
+    |> Kernel.++(["--tag", "issue:#{issue_identifier}"])
+    |> Kernel.++(["--log-group-id", "symphony-#{session_id}"])
+    |> append_prompt(prompt)
+  end
+
+  defp append_prompt(argv, :redacted_prompt), do: argv ++ ["[prompt redacted]"]
+  defp append_prompt(argv, prompt) when is_binary(prompt), do: argv ++ [prompt]
+
+  defp maybe_append_flag(argv, true, flag), do: argv ++ [flag]
+  defp maybe_append_flag(argv, _condition, _flag), do: argv
+
+  defp maybe_append_model(argv, true, flag, model) when is_binary(model), do: argv ++ [flag, model]
+  defp maybe_append_model(argv, _condition, _flag, _model), do: argv
+
+  defp launch_script(workspace, settings, argv, log_path, issue, session_id) do
+    droid_command =
+      [settings.command | argv]
+      |> Enum.map_join(" ", &shell_escape/1)
+
+    [
+      "set -o pipefail",
+      "cd #{shell_escape(workspace)}",
+      "mkdir -p #{shell_escape(Path.dirname(log_path))}",
+      "{",
+      "  if [ -f .symphony-worker-env ]; then",
+      "    set -a",
+      "    . ./.symphony-worker-env || exit $?",
+      "    set +a",
+      "  fi",
+      "  export SYMPHONY_ISSUE_ID=#{shell_escape(issue_id_for_env(issue))}",
+      "  export SYMPHONY_ISSUE_IDENTIFIER=#{shell_escape(issue_identifier(issue))}",
+      "  export SYMPHONY_RUN_ID=#{shell_escape(session_id)}",
+      "  export SYMPHONY_RUNTIME_ADAPTER=droid",
+      "  printf '%s\\t%s\\t%s\\t%s\\t%s\\t%s\\t%s\\t%s\\t%s\\t%s\\n' #{@identity_marker |> shell_escape()} \"$(whoami)\" \"${HOME:-}\" \"$(pwd -P)\" \"${PATH:-}\" \"${GP_INSTANCE:-}\" \"${SYMPHONY_ISSUE_IDENTIFIER:-}\" \"${SYMPHONY_RUN_ID:-}\" \"$(command -v droid 2>/dev/null || true)\" \"$(ps -o user= -p $$ 2>/dev/null | tr -d '[:space:]')\"",
+      "  printf '%s\\t%s\\n' #{@branch_marker |> shell_escape()} \"$(git branch --show-current 2>/dev/null || true)\"",
+      "  if ! command -v droid >/dev/null 2>&1; then",
+      "    echo 'Droid executable not found on PATH' >&2",
+      "    exit 127",
+      "  fi",
+      "  #{droid_command}",
+      "  status=$?",
+      "  printf '%s\\t%s\\n' #{@exit_marker |> shell_escape()} \"$status\"",
+      "  exit \"$status\"",
+      "} 2>&1 | tee #{shell_escape(log_path)}",
+      "exit ${PIPESTATUS[0]}"
+    ]
+    |> Enum.join("\n")
+  end
+
+  defp normalize_droid_output(output, metadata) do
+    output
+    |> strip_marker_lines()
+    |> decode_droid_json()
+    |> case do
+      {:ok, payload, raw} -> {:ok, normalized_payload(payload, raw, metadata)}
+      {:error, reason} -> {:error, reason}
+    end
+  end
+
+  defp decode_droid_json(cleaned_output) do
+    trimmed = String.trim(cleaned_output)
+
+    if trimmed == "" do
+      {:error, {:droid_invalid_json, :empty_output}}
+    else
+      case Jason.decode(trimmed) do
+        {:ok, payload} ->
+          {:ok, payload, trimmed}
+
+        {:error, direct_reason} ->
+          decode_droid_json_line(trimmed, direct_reason)
+      end
+    end
+  end
+
+  defp decode_droid_json_line(output, direct_reason) do
+    output
+    |> String.split("\n", trim: true)
+    |> Enum.map(&String.trim/1)
+    |> Enum.filter(&(String.starts_with?(&1, "{") or String.starts_with?(&1, "[")))
+    |> Enum.find_value(fn line ->
+      case Jason.decode(line) do
+        {:ok, payload} -> {:ok, payload, line}
+        {:error, _reason} -> nil
+      end
+    end)
+    |> case do
+      nil -> {:error, {:droid_invalid_json, Exception.message(direct_reason)}}
+      decoded -> decoded
+    end
+  end
+
+  defp normalized_payload(payload, raw, metadata) do
+    payload_map = payload_map(payload)
+    model_id = first_string(payload_map, ["model_id", "modelId", "model"]) || metadata.model_id
+    session_id = first_string(payload_map, ["session_id", "sessionId", "session", "id"]) || metadata.session_id
+    summary = payload_summary(payload_map)
+    status = first_string(payload_map, ["status", "state"]) || "completed"
+    usage = payload_usage(payload_map)
+
+    %{
+      payload: payload_map,
+      raw: raw,
+      structured_output: payload_map,
+      summary: summary,
+      status: status,
+      model_id: model_id,
+      session_id: session_id,
+      usage: usage
+    }
+  end
+
+  defp payload_map(payload) when is_map(payload), do: payload
+  defp payload_map(payload), do: %{"output" => payload}
+
+  defp payload_summary(payload) when is_map(payload) do
+    first_string(payload, ["summary", "message", "text", "output"]) ||
+      result_summary(Map.get(payload, "result") || Map.get(payload, :result)) ||
+      "Droid phase completed"
+  end
+
+  defp result_summary(%{"summary" => summary}) when is_binary(summary), do: summary
+  defp result_summary(%{summary: summary}) when is_binary(summary), do: summary
+  defp result_summary(result) when is_binary(result), do: result
+  defp result_summary(_result), do: nil
+
+  defp payload_usage(payload) when is_map(payload) do
+    usage =
+      Map.get(payload, "usage") ||
+        Map.get(payload, :usage) ||
+        Map.get(payload, "tokenUsage") ||
+        Map.get(payload, :tokenUsage)
+
+    if is_map(usage), do: usage, else: %{}
+  end
+
+  defp first_string(map, keys) when is_map(map) do
+    Enum.find_value(keys, fn key ->
+      value = Map.get(map, key) || Map.get(map, atom_key(key))
+
+      if is_binary(value) and String.trim(value) != "" do
+        value
+      end
+    end)
+  end
+
+  defp atom_key(key) when is_binary(key) do
+    String.to_existing_atom(key)
+  rescue
+    ArgumentError -> key
+  end
+
+  defp atom_key(key), do: key
+
+  defp strip_marker_lines(output) when is_binary(output) do
+    output
+    |> String.split("\n")
+    |> Enum.reject(fn line ->
+      String.starts_with?(line, @identity_marker <> "\t") or
+        String.starts_with?(line, @branch_marker <> "\t") or
+        String.starts_with?(line, @exit_marker <> "\t")
+    end)
+    |> Enum.join("\n")
+  end
+
+  defp parse_execution_identity(output) when is_binary(output) do
+    output
+    |> String.split("\n")
+    |> Enum.find(&String.starts_with?(&1, @identity_marker <> "\t"))
+    |> case do
+      nil ->
+        nil
+
+      line ->
+        case String.split(line, "\t", parts: 10) do
+          [
+            @identity_marker,
+            whoami,
+            home,
+            pwd,
+            path,
+            gp_instance,
+            issue_identifier,
+            run_id,
+            droid_path,
+            process_owner
+          ] ->
+            %{
+              whoami: whoami,
+              home: home,
+              pwd: pwd,
+              path: path,
+              gp_instance: blank_to_nil(gp_instance),
+              issue_identifier: issue_identifier,
+              run_id: run_id,
+              droid_path: blank_to_nil(droid_path),
+              process_owner: blank_to_nil(process_owner)
+            }
+
+          _ ->
+            nil
+        end
+    end
+  end
+
+  defp parse_branch(output) when is_binary(output) do
+    output
+    |> String.split("\n")
+    |> Enum.find_value(fn line ->
+      case String.split(line, "\t", parts: 2) do
+        [@branch_marker, branch] -> blank_to_nil(branch)
+        _ -> nil
+      end
+    end)
+  end
+
+  defp parse_exit_code(output) when is_binary(output) do
+    output
+    |> String.split("\n")
+    |> Enum.find_value(fn line ->
+      case String.split(line, "\t", parts: 2) do
+        [@exit_marker, code] ->
+          parse_integer(code)
+
+        _ ->
+          nil
+      end
+    end)
+  end
+
+  defp parse_integer(value) when is_binary(value) do
+    case Integer.parse(String.trim(value)) do
+      {parsed, ""} -> parsed
+      _ -> nil
+    end
+  end
+
+  defp base_metadata(session, issue, session_id, attempt, settings, log_path, argv) do
+    %{
+      runtime_adapter: "droid",
+      session_id: session_id,
+      workspace_path: session.workspace,
+      worker_host: session.worker_host,
+      issue_identifier: issue_identifier(issue),
+      issue_id: issue_id_for_env(issue),
+      attempt: attempt,
+      model_id: settings && settings.model,
+      log_path: log_path,
+      droid_command: settings && settings.command,
+      droid_argv: argv
+    }
+  end
+
+  defp emit_message(on_message, event, metadata, details) when is_function(on_message, 1) do
+    message =
+      metadata
+      |> Enum.reject(fn {_key, value} -> is_nil(value) end)
+      |> Map.new()
+      |> Map.merge(details)
+      |> Map.put(:event, event)
+      |> Map.put(:timestamp, DateTime.utc_now())
+
+    on_message.(message)
+  end
 
   defp droid_session_id(%{identifier: identifier}) when is_binary(identifier) and identifier != "" do
     "droid-#{identifier}-#{System.unique_integer([:positive])}"
@@ -67,6 +551,64 @@ defmodule SymphonyElixir.Runtime.Droid do
   defp droid_session_id(_issue) do
     "droid-#{System.unique_integer([:positive])}"
   end
+
+  defp droid_log_path(workspace, issue_identifier, session_id) do
+    safe_issue = String.replace(issue_identifier || "issue", ~r/[^a-zA-Z0-9._-]/, "_")
+    safe_session = String.replace(session_id, ~r/[^a-zA-Z0-9._-]/, "_")
+    Path.join([workspace, ".symphony", "droid", "#{safe_issue}-#{safe_session}.log"])
+  end
+
+  defp bash_executable do
+    case System.find_executable("bash") do
+      nil -> {:error, :bash_not_found}
+      executable -> {:ok, executable}
+    end
+  end
+
+  defp stop_port(port) when is_port(port) do
+    case :erlang.port_info(port) do
+      :undefined ->
+        :ok
+
+      _ ->
+        try do
+          Port.close(port)
+          :ok
+        rescue
+          ArgumentError ->
+            :ok
+        end
+    end
+  end
+
+  defp issue_identifier(%{identifier: identifier}) when is_binary(identifier) and identifier != "", do: identifier
+  defp issue_identifier(%{id: issue_id}) when is_binary(issue_id) and issue_id != "", do: issue_id
+  defp issue_identifier(_issue), do: "issue"
+
+  defp issue_id_for_env(%{id: issue_id}) when is_binary(issue_id), do: issue_id
+  defp issue_id_for_env(_issue), do: ""
+
+  defp issue_id_for_log(%{id: issue_id}) when is_binary(issue_id), do: issue_id
+  defp issue_id_for_log(_issue), do: "n/a"
+
+  defp maybe_put(map, _key, nil), do: map
+  defp maybe_put(map, key, value), do: Map.put(map, key, value)
+
+  defp blank_to_nil(value) when is_binary(value) do
+    case String.trim(value) do
+      "" -> nil
+      trimmed -> trimmed
+    end
+  end
+
+  defp worker_host_for_log(nil), do: "local"
+  defp worker_host_for_log(worker_host), do: worker_host
+
+  defp shell_escape(value) when is_binary(value) do
+    "'" <> String.replace(value, "'", "'\"'\"'") <> "'"
+  end
+
+  defp shell_escape(value), do: value |> to_string() |> shell_escape()
 
   defp default_on_message(_message), do: :ok
 end

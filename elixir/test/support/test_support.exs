@@ -118,6 +118,16 @@ defmodule SymphonyElixir.TestSupport do
           codex_turn_timeout_ms: 3_600_000,
           codex_read_timeout_ms: 5_000,
           codex_stall_timeout_ms: 300_000,
+          droid_command: "droid",
+          droid_model: "custom:CLIProxyAPI-Codex-GPT-5.5-0",
+          droid_auto: "medium",
+          droid_turn_timeout_ms: 3_600_000,
+          droid_read_timeout_ms: 5_000,
+          droid_stall_timeout_ms: 300_000,
+          droid_mission: false,
+          droid_worker_model: nil,
+          droid_validator_model: nil,
+          droid_spec_model: nil,
           hook_after_create: nil,
           hook_before_run: nil,
           hook_after_run: nil,
@@ -159,6 +169,16 @@ defmodule SymphonyElixir.TestSupport do
     codex_turn_timeout_ms = Keyword.get(config, :codex_turn_timeout_ms)
     codex_read_timeout_ms = Keyword.get(config, :codex_read_timeout_ms)
     codex_stall_timeout_ms = Keyword.get(config, :codex_stall_timeout_ms)
+    droid_command = Keyword.get(config, :droid_command)
+    droid_model = Keyword.get(config, :droid_model)
+    droid_auto = Keyword.get(config, :droid_auto)
+    droid_turn_timeout_ms = Keyword.get(config, :droid_turn_timeout_ms)
+    droid_read_timeout_ms = Keyword.get(config, :droid_read_timeout_ms)
+    droid_stall_timeout_ms = Keyword.get(config, :droid_stall_timeout_ms)
+    droid_mission = Keyword.get(config, :droid_mission)
+    droid_worker_model = Keyword.get(config, :droid_worker_model)
+    droid_validator_model = Keyword.get(config, :droid_validator_model)
+    droid_spec_model = Keyword.get(config, :droid_spec_model)
     hook_after_create = Keyword.get(config, :hook_after_create)
     hook_before_run = Keyword.get(config, :hook_before_run)
     hook_after_run = Keyword.get(config, :hook_after_run)
@@ -203,6 +223,18 @@ defmodule SymphonyElixir.TestSupport do
         "  turn_timeout_ms: #{yaml_value(codex_turn_timeout_ms)}",
         "  read_timeout_ms: #{yaml_value(codex_read_timeout_ms)}",
         "  stall_timeout_ms: #{yaml_value(codex_stall_timeout_ms)}",
+        droid_yaml(%{
+          command: droid_command,
+          model: droid_model,
+          auto: droid_auto,
+          turn_timeout_ms: droid_turn_timeout_ms,
+          read_timeout_ms: droid_read_timeout_ms,
+          stall_timeout_ms: droid_stall_timeout_ms,
+          mission: droid_mission,
+          worker_model: droid_worker_model,
+          validator_model: droid_validator_model,
+          spec_model: droid_spec_model
+        }),
         hooks_yaml(hook_after_create, hook_before_run, hook_after_run, hook_before_remove, hook_timeout_ms),
         observability_yaml(observability_enabled, observability_refresh_ms, observability_render_interval_ms),
         server_yaml(server_port, server_host),
@@ -273,6 +305,24 @@ defmodule SymphonyElixir.TestSupport do
       "runtime:",
       "  adapter: #{yaml_value(adapter)}",
       kind && "  kind: #{yaml_value(kind)}"
+    ]
+    |> Enum.reject(&(&1 in [nil, false]))
+    |> Enum.join("\n")
+  end
+
+  defp droid_yaml(config) do
+    [
+      "droid:",
+      "  command: #{yaml_value(config.command)}",
+      "  model: #{yaml_value(config.model)}",
+      "  auto: #{yaml_value(config.auto)}",
+      "  turn_timeout_ms: #{yaml_value(config.turn_timeout_ms)}",
+      "  read_timeout_ms: #{yaml_value(config.read_timeout_ms)}",
+      "  stall_timeout_ms: #{yaml_value(config.stall_timeout_ms)}",
+      "  mission: #{yaml_value(config.mission)}",
+      config.worker_model && "  worker_model: #{yaml_value(config.worker_model)}",
+      config.validator_model && "  validator_model: #{yaml_value(config.validator_model)}",
+      config.spec_model && "  spec_model: #{yaml_value(config.spec_model)}"
     ]
     |> Enum.reject(&(&1 in [nil, false]))
     |> Enum.join("\n")

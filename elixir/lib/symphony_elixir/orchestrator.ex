@@ -144,7 +144,9 @@ defmodule SymphonyElixir.Orchestrator do
                 delay_type: :continuation,
                 worker_host: Map.get(running_entry, :worker_host),
                 workspace_path: Map.get(running_entry, :workspace_path),
-                runtime_adapter: Map.get(running_entry, :runtime_adapter)
+                runtime_adapter: Map.get(running_entry, :runtime_adapter),
+                model_id: Map.get(running_entry, :model_id),
+                log_path: Map.get(running_entry, :log_path)
               })
 
             _ ->
@@ -157,7 +159,11 @@ defmodule SymphonyElixir.Orchestrator do
                 error: "agent exited: #{inspect(reason)}",
                 worker_host: Map.get(running_entry, :worker_host),
                 workspace_path: Map.get(running_entry, :workspace_path),
-                runtime_adapter: Map.get(running_entry, :runtime_adapter)
+                runtime_adapter: Map.get(running_entry, :runtime_adapter),
+                model_id: Map.get(running_entry, :model_id),
+                log_path: Map.get(running_entry, :log_path),
+                exit_code: Map.get(running_entry, :exit_code),
+                duration_ms: Map.get(running_entry, :duration_ms)
               })
           end
 
@@ -470,7 +476,7 @@ defmodule SymphonyElixir.Orchestrator do
   end
 
   defp reconcile_stalled_running_issues(%State{} = state) do
-    timeout_ms = Config.settings!().codex.stall_timeout_ms
+    timeout_ms = Config.runtime_stall_timeout_ms()
 
     cond do
       timeout_ms <= 0 ->
@@ -504,7 +510,12 @@ defmodule SymphonyElixir.Orchestrator do
       |> schedule_issue_retry(issue_id, next_attempt, %{
         identifier: identifier,
         error: "stalled for #{elapsed_ms}ms without runtime activity",
-        runtime_adapter: Map.get(running_entry, :runtime_adapter)
+        worker_host: Map.get(running_entry, :worker_host),
+        workspace_path: Map.get(running_entry, :workspace_path),
+        runtime_adapter: Map.get(running_entry, :runtime_adapter),
+        model_id: Map.get(running_entry, :model_id),
+        log_path: Map.get(running_entry, :log_path),
+        duration_ms: elapsed_ms
       })
     else
       state
@@ -744,6 +755,14 @@ defmodule SymphonyElixir.Orchestrator do
             codex_last_reported_input_tokens: 0,
             codex_last_reported_output_tokens: 0,
             codex_last_reported_total_tokens: 0,
+            model_id: nil,
+            log_path: nil,
+            exit_code: nil,
+            duration_ms: nil,
+            droid_command: nil,
+            droid_argv: nil,
+            execution_identity: nil,
+            branch: nil,
             turn_count: 0,
             retry_attempt: normalize_retry_attempt(attempt),
             started_at: DateTime.utc_now()
@@ -810,6 +829,10 @@ defmodule SymphonyElixir.Orchestrator do
     worker_host = pick_retry_worker_host(previous_retry, metadata)
     workspace_path = pick_retry_workspace_path(previous_retry, metadata)
     runtime_adapter = pick_retry_runtime_adapter(previous_retry, metadata)
+    model_id = pick_retry_metadata(previous_retry, metadata, :model_id)
+    log_path = pick_retry_metadata(previous_retry, metadata, :log_path)
+    exit_code = pick_retry_metadata(previous_retry, metadata, :exit_code)
+    duration_ms = pick_retry_metadata(previous_retry, metadata, :duration_ms)
 
     if is_reference(old_timer) do
       Process.cancel_timer(old_timer)
@@ -833,7 +856,11 @@ defmodule SymphonyElixir.Orchestrator do
             error: error,
             worker_host: worker_host,
             workspace_path: workspace_path,
-            runtime_adapter: runtime_adapter
+            runtime_adapter: runtime_adapter,
+            model_id: model_id,
+            log_path: log_path,
+            exit_code: exit_code,
+            duration_ms: duration_ms
           })
     }
   end
@@ -846,7 +873,11 @@ defmodule SymphonyElixir.Orchestrator do
           error: Map.get(retry_entry, :error),
           worker_host: Map.get(retry_entry, :worker_host),
           workspace_path: Map.get(retry_entry, :workspace_path),
-          runtime_adapter: Map.get(retry_entry, :runtime_adapter)
+          runtime_adapter: Map.get(retry_entry, :runtime_adapter),
+          model_id: Map.get(retry_entry, :model_id),
+          log_path: Map.get(retry_entry, :log_path),
+          exit_code: Map.get(retry_entry, :exit_code),
+          duration_ms: Map.get(retry_entry, :duration_ms)
         }
 
         {:ok, attempt, metadata, %{state | retry_attempts: Map.delete(state.retry_attempts, issue_id)}}
@@ -996,6 +1027,10 @@ defmodule SymphonyElixir.Orchestrator do
 
   defp pick_retry_runtime_adapter(previous_retry, metadata) do
     metadata[:runtime_adapter] || Map.get(previous_retry, :runtime_adapter) || Config.runtime_adapter()
+  end
+
+  defp pick_retry_metadata(previous_retry, metadata, key) do
+    metadata[key] || Map.get(previous_retry, key)
   end
 
   defp maybe_put_runtime_value(running_entry, _key, nil), do: running_entry
@@ -1158,6 +1193,14 @@ defmodule SymphonyElixir.Orchestrator do
           last_codex_timestamp: metadata.last_codex_timestamp,
           last_codex_message: metadata.last_codex_message,
           last_codex_event: metadata.last_codex_event,
+          model_id: Map.get(metadata, :model_id),
+          log_path: Map.get(metadata, :log_path),
+          exit_code: Map.get(metadata, :exit_code),
+          duration_ms: Map.get(metadata, :duration_ms),
+          droid_command: Map.get(metadata, :droid_command),
+          droid_argv: Map.get(metadata, :droid_argv),
+          execution_identity: Map.get(metadata, :execution_identity),
+          branch: Map.get(metadata, :branch),
           routing: issue_routing_payload(metadata.issue, config),
           runtime_seconds: running_seconds(metadata.started_at, now)
         }
@@ -1174,7 +1217,11 @@ defmodule SymphonyElixir.Orchestrator do
           error: Map.get(retry, :error),
           runtime_adapter: Map.get(retry, :runtime_adapter) || config.runtime.adapter,
           worker_host: Map.get(retry, :worker_host),
-          workspace_path: Map.get(retry, :workspace_path)
+          workspace_path: Map.get(retry, :workspace_path),
+          model_id: Map.get(retry, :model_id),
+          log_path: Map.get(retry, :log_path),
+          exit_code: Map.get(retry, :exit_code),
+          duration_ms: Map.get(retry, :duration_ms)
         }
       end)
 
@@ -1291,6 +1338,9 @@ defmodule SymphonyElixir.Orchestrator do
       workflow_path: Workflow.workflow_file_path(),
       runtime_adapter: config.runtime.adapter,
       codex_command: config.codex.command,
+      droid_command: config.droid.command,
+      droid_model: config.droid.model,
+      droid_auto: config.droid.auto,
       worker_ssh_hosts: config.worker.ssh_hosts,
       branch: git_metadata(cwd, ["branch", "--show-current"]),
       commit: git_metadata(cwd, ["rev-parse", "HEAD"])
@@ -1327,6 +1377,7 @@ defmodule SymphonyElixir.Orchestrator do
     last_reported_output = Map.get(running_entry, :codex_last_reported_output_tokens, 0)
     last_reported_total = Map.get(running_entry, :codex_last_reported_total_tokens, 0)
     turn_count = Map.get(running_entry, :turn_count, 0)
+    runtime_metadata = extract_runtime_metadata(update)
 
     {
       Map.merge(running_entry, %{
@@ -1342,6 +1393,14 @@ defmodule SymphonyElixir.Orchestrator do
         codex_last_reported_input_tokens: max(last_reported_input, token_delta.input_reported),
         codex_last_reported_output_tokens: max(last_reported_output, token_delta.output_reported),
         codex_last_reported_total_tokens: max(last_reported_total, token_delta.total_reported),
+        model_id: runtime_metadata_value(running_entry, runtime_metadata, :model_id),
+        log_path: runtime_metadata_value(running_entry, runtime_metadata, :log_path),
+        exit_code: runtime_metadata_value(running_entry, runtime_metadata, :exit_code),
+        duration_ms: runtime_metadata_value(running_entry, runtime_metadata, :duration_ms),
+        droid_command: runtime_metadata_value(running_entry, runtime_metadata, :droid_command),
+        droid_argv: runtime_metadata_value(running_entry, runtime_metadata, :droid_argv),
+        execution_identity: runtime_metadata_value(running_entry, runtime_metadata, :execution_identity),
+        branch: runtime_metadata_value(running_entry, runtime_metadata, :branch),
         turn_count: turn_count_for_update(turn_count, running_entry.session_id, update)
       }),
       token_delta
@@ -1396,6 +1455,35 @@ defmodule SymphonyElixir.Orchestrator do
       message: update[:payload] || update[:raw],
       timestamp: update[:timestamp]
     }
+  end
+
+  defp extract_runtime_metadata(update) when is_map(update) do
+    %{
+      model_id: metadata_value(update, [:model_id, "model_id", :model, "model"]),
+      log_path: metadata_value(update, [:log_path, "log_path"]),
+      exit_code: metadata_value(update, [:exit_code, "exit_code"]),
+      duration_ms: metadata_value(update, [:duration_ms, "duration_ms"]),
+      droid_command: metadata_value(update, [:droid_command, "droid_command"]),
+      droid_argv: metadata_value(update, [:droid_argv, "droid_argv"]),
+      execution_identity: metadata_value(update, [:execution_identity, "execution_identity"]),
+      branch: metadata_value(update, [:branch, "branch"])
+    }
+  end
+
+  defp runtime_metadata_value(running_entry, runtime_metadata, key) do
+    case Map.get(runtime_metadata, key) do
+      nil -> Map.get(running_entry, key)
+      value -> value
+    end
+  end
+
+  defp metadata_value(update, keys) when is_map(update) and is_list(keys) do
+    Enum.find_value(keys, fn key ->
+      case Map.get(update, key) do
+        nil -> nil
+        value -> value
+      end
+    end)
   end
 
   defp schedule_tick(%State{} = state, delay_ms) when is_integer(delay_ms) and delay_ms >= 0 do

@@ -118,6 +118,7 @@ defmodule SymphonyElixirWeb.Presenter do
         total_tokens: entry.codex_total_tokens
       }
     }
+    |> put_optional_runtime_fields(entry)
   end
 
   defp retry_entry_payload(entry) do
@@ -131,6 +132,7 @@ defmodule SymphonyElixirWeb.Presenter do
       worker_host: Map.get(entry, :worker_host),
       workspace_path: Map.get(entry, :workspace_path)
     }
+    |> put_optional_runtime_fields(entry)
   end
 
   defp running_issue_payload(running) do
@@ -152,6 +154,7 @@ defmodule SymphonyElixirWeb.Presenter do
         total_tokens: running.codex_total_tokens
       }
     }
+    |> put_optional_runtime_fields(running)
   end
 
   defp retry_issue_payload(retry) do
@@ -163,6 +166,29 @@ defmodule SymphonyElixirWeb.Presenter do
       worker_host: Map.get(retry, :worker_host),
       workspace_path: Map.get(retry, :workspace_path)
     }
+    |> put_optional_runtime_fields(retry)
+  end
+
+  defp put_optional_runtime_fields(payload, source) when is_map(payload) and is_map(source) do
+    Enum.reduce(
+      [
+        :model_id,
+        :log_path,
+        :exit_code,
+        :duration_ms,
+        :droid_command,
+        :droid_argv,
+        :execution_identity,
+        :branch
+      ],
+      payload,
+      fn key, acc ->
+        case Map.get(source, key) do
+          nil -> acc
+          value -> Map.put(acc, key, value)
+        end
+      end
+    )
   end
 
   defp workspace_path(issue_identifier, running, retry) do

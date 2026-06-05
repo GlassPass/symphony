@@ -832,6 +832,56 @@ defmodule SymphonyElixir.WorkspaceAndConfigTest do
     assert config.codex.turn_timeout_ms == 3_600_000
     assert config.codex.read_timeout_ms == 5_000
     assert config.codex.stall_timeout_ms == 300_000
+    assert config.droid.command == "droid"
+    assert config.droid.model == "custom:CLIProxyAPI-Codex-GPT-5.5-0"
+    assert config.droid.worker_model == "custom:CLIProxyAPI-Codex-GPT-5.5-0"
+    assert config.droid.validator_model == "custom:CLIProxyAPI-Codex-GPT-5.5-0"
+    assert config.droid.spec_model == "custom:CLIProxyAPI-Codex-GPT-5.5-0"
+    assert config.droid.auto == "medium"
+    assert config.droid.turn_timeout_ms == 3_600_000
+    assert config.droid.read_timeout_ms == 5_000
+    assert config.droid.stall_timeout_ms == 300_000
+
+    write_workflow_file!(Workflow.workflow_file_path(),
+      runtime_adapter: "droid",
+      droid_model: "custom:CLIProxyAPI-Codex-GPT-5.5-0",
+      droid_worker_model: "custom:CLIProxyAPI-Codex-GPT-5.5-0",
+      droid_validator_model: "custom:CLIProxyAPI-Codex-GPT-5.5-0",
+      droid_spec_model: "custom:CLIProxyAPI-Codex-GPT-5.5-0",
+      droid_auto: "HIGH",
+      droid_turn_timeout_ms: 12_345,
+      droid_read_timeout_ms: 234,
+      droid_stall_timeout_ms: 456
+    )
+
+    assert :ok = Config.validate!()
+    assert {:ok, droid_runtime} = Config.droid_runtime_settings()
+    assert droid_runtime.model == "custom:CLIProxyAPI-Codex-GPT-5.5-0"
+    assert droid_runtime.worker_model == "custom:CLIProxyAPI-Codex-GPT-5.5-0"
+    assert droid_runtime.validator_model == "custom:CLIProxyAPI-Codex-GPT-5.5-0"
+    assert droid_runtime.spec_model == "custom:CLIProxyAPI-Codex-GPT-5.5-0"
+    assert droid_runtime.auto == "high"
+    assert droid_runtime.turn_timeout_ms == 12_345
+    assert droid_runtime.read_timeout_ms == 234
+    assert droid_runtime.stall_timeout_ms == 456
+    assert Config.runtime_stall_timeout_ms() == 456
+
+    write_workflow_file!(Workflow.workflow_file_path(),
+      runtime_adapter: "droid",
+      droid_model: "gpt-5.5"
+    )
+
+    assert {:error, {:invalid_workflow_config, message}} = Config.validate!()
+    assert message =~ "droid.model"
+    assert message =~ "custom:CLIProxyAPI-"
+
+    write_workflow_file!(Workflow.workflow_file_path(),
+      runtime_adapter: "droid",
+      droid_auto: "autopilot"
+    )
+
+    assert {:error, {:invalid_workflow_config, message}} = Config.validate!()
+    assert message =~ "droid.auto"
 
     write_workflow_file!(Workflow.workflow_file_path(),
       codex_command: "codex --config 'model=\"gpt-5.5\"' app-server"

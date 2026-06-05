@@ -25,6 +25,18 @@ defmodule SymphonyElixir.Config do
           thread_sandbox: String.t(),
           turn_sandbox_policy: map()
         }
+  @type droid_runtime_settings :: %{
+          command: String.t(),
+          model: String.t(),
+          auto: String.t(),
+          turn_timeout_ms: pos_integer(),
+          read_timeout_ms: pos_integer(),
+          stall_timeout_ms: non_neg_integer(),
+          mission: boolean(),
+          worker_model: String.t(),
+          validator_model: String.t(),
+          spec_model: String.t()
+        }
   @type runtime_adapter :: String.t()
 
   @spec settings() :: {:ok, Schema.t()} | {:error, term()}
@@ -120,6 +132,39 @@ defmodule SymphonyElixir.Config do
     end
   end
 
+  @spec droid_runtime_settings() :: {:ok, droid_runtime_settings()} | {:error, term()}
+  def droid_runtime_settings do
+    with {:ok, settings} <- settings(),
+         :ok <- validate_droid_model(settings.droid.model),
+         :ok <- validate_droid_model(settings.droid.worker_model),
+         :ok <- validate_droid_model(settings.droid.validator_model),
+         :ok <- validate_droid_model(settings.droid.spec_model) do
+      {:ok,
+       %{
+         command: settings.droid.command,
+         model: settings.droid.model,
+         auto: settings.droid.auto,
+         turn_timeout_ms: settings.droid.turn_timeout_ms,
+         read_timeout_ms: settings.droid.read_timeout_ms,
+         stall_timeout_ms: settings.droid.stall_timeout_ms,
+         mission: settings.droid.mission,
+         worker_model: settings.droid.worker_model,
+         validator_model: settings.droid.validator_model,
+         spec_model: settings.droid.spec_model
+       }}
+    end
+  end
+
+  @spec runtime_stall_timeout_ms() :: non_neg_integer()
+  def runtime_stall_timeout_ms do
+    settings = settings!()
+
+    case settings.runtime.adapter do
+      "droid" -> settings.droid.stall_timeout_ms
+      _ -> settings.codex.stall_timeout_ms
+    end
+  end
+
   defp validate_semantics(settings) do
     with :ok <- validate_tracker_semantics(settings) do
       validate_runtime_semantics(settings)
@@ -154,6 +199,9 @@ defmodule SymphonyElixir.Config do
       settings.runtime.adapter not in ["codex", "droid"] ->
         {:error, {:unsupported_runtime_adapter, settings.runtime.adapter}}
 
+      settings.runtime.adapter == "droid" ->
+        validate_droid_model(settings.droid.model)
+
       true ->
         :ok
     end
@@ -161,6 +209,16 @@ defmodule SymphonyElixir.Config do
 
   defp present_string?(value) when is_binary(value), do: String.trim(value) != ""
   defp present_string?(_value), do: false
+
+  defp validate_droid_model(model) when is_binary(model) do
+    if String.starts_with?(String.trim(model), "custom:CLIProxyAPI-") do
+      :ok
+    else
+      {:error, {:invalid_droid_model, model}}
+    end
+  end
+
+  defp validate_droid_model(_model), do: {:error, :missing_droid_model}
 
   defp format_config_error(reason) do
     case reason do

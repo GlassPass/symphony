@@ -264,6 +264,100 @@ defmodule SymphonyElixir.Config.Schema do
     end
   end
 
+  defmodule Droid do
+    @moduledoc false
+    use Ecto.Schema
+    import Ecto.Changeset
+
+    @primary_key false
+    @default_model "custom:CLIProxyAPI-Codex-GPT-5.5-0"
+    @valid_auto_levels ["low", "medium", "high"]
+
+    embedded_schema do
+      field(:command, :string, default: "droid")
+      field(:model, :string, default: @default_model)
+      field(:auto, :string, default: "medium")
+      field(:turn_timeout_ms, :integer, default: 3_600_000)
+      field(:read_timeout_ms, :integer, default: 5_000)
+      field(:stall_timeout_ms, :integer, default: 300_000)
+      field(:mission, :boolean, default: false)
+      field(:worker_model, :string)
+      field(:validator_model, :string)
+      field(:spec_model, :string)
+    end
+
+    @spec changeset(%__MODULE__{}, map()) :: Ecto.Changeset.t()
+    def changeset(schema, attrs) do
+      schema
+      |> cast(
+        attrs,
+        [
+          :command,
+          :model,
+          :auto,
+          :turn_timeout_ms,
+          :read_timeout_ms,
+          :stall_timeout_ms,
+          :mission,
+          :worker_model,
+          :validator_model,
+          :spec_model
+        ],
+        empty_values: []
+      )
+      |> normalize_auto()
+      |> validate_required([:command, :model, :auto])
+      |> validate_inclusion(:auto, @valid_auto_levels)
+      |> validate_number(:turn_timeout_ms, greater_than: 0)
+      |> validate_number(:read_timeout_ms, greater_than: 0)
+      |> validate_number(:stall_timeout_ms, greater_than_or_equal_to: 0)
+      |> validate_cli_proxy_model(:model)
+      |> validate_optional_cli_proxy_model(:worker_model)
+      |> validate_optional_cli_proxy_model(:validator_model)
+      |> validate_optional_cli_proxy_model(:spec_model)
+    end
+
+    defp normalize_auto(changeset) do
+      update_change(changeset, :auto, fn
+        auto when is_binary(auto) ->
+          auto
+          |> String.trim()
+          |> String.downcase()
+
+        auto ->
+          auto
+      end)
+    end
+
+    defp validate_cli_proxy_model(changeset, field) do
+      validate_change(changeset, field, fn ^field, model ->
+        if cli_proxy_model?(model) do
+          []
+        else
+          [{field, "must be an explicit custom:CLIProxyAPI- model"}]
+        end
+      end)
+    end
+
+    defp validate_optional_cli_proxy_model(changeset, field) do
+      validate_change(changeset, field, fn ^field, model ->
+        if is_nil(model) or cli_proxy_model?(model) do
+          []
+        else
+          [{field, "must be an explicit custom:CLIProxyAPI- model"}]
+        end
+      end)
+    end
+
+    defp cli_proxy_model?(model) when is_binary(model) do
+      model
+      |> String.trim()
+      |> String.starts_with?("custom:CLIProxyAPI-")
+    end
+
+    defp cli_proxy_model?(_model), do: false
+  end
+
   defmodule Hooks do
     @moduledoc false
     use Ecto.Schema
@@ -334,6 +428,7 @@ defmodule SymphonyElixir.Config.Schema do
     embeds_one(:agent, Agent, on_replace: :update, defaults_to_struct: true)
     embeds_one(:runtime, Runtime, on_replace: :update, defaults_to_struct: true)
     embeds_one(:codex, Codex, on_replace: :update, defaults_to_struct: true)
+    embeds_one(:droid, Droid, on_replace: :update, defaults_to_struct: true)
     embeds_one(:hooks, Hooks, on_replace: :update, defaults_to_struct: true)
     embeds_one(:observability, Observability, on_replace: :update, defaults_to_struct: true)
     embeds_one(:server, Server, on_replace: :update, defaults_to_struct: true)
@@ -430,6 +525,7 @@ defmodule SymphonyElixir.Config.Schema do
     |> cast_embed(:agent, with: &Agent.changeset/2)
     |> cast_embed(:runtime, with: &Runtime.changeset/2)
     |> cast_embed(:codex, with: &Codex.changeset/2)
+    |> cast_embed(:droid, with: &Droid.changeset/2)
     |> cast_embed(:hooks, with: &Hooks.changeset/2)
     |> cast_embed(:observability, with: &Observability.changeset/2)
     |> cast_embed(:server, with: &Server.changeset/2)
@@ -469,7 +565,16 @@ defmodule SymphonyElixir.Config.Schema do
         turn_sandbox_policy: normalize_optional_map(settings.codex.turn_sandbox_policy)
     }
 
-    %{settings | tracker: tracker, workspace: workspace, codex: codex}
+    droid = %{
+      settings.droid
+      | command: normalize_droid_command(settings.droid.command),
+        model: normalize_droid_model(settings.droid.model),
+        worker_model: normalize_optional_droid_model(settings.droid.worker_model, settings.droid.model),
+        validator_model: normalize_optional_droid_model(settings.droid.validator_model, settings.droid.model),
+        spec_model: normalize_optional_droid_model(settings.droid.spec_model, settings.droid.model)
+    }
+
+    %{settings | tracker: tracker, workspace: workspace, codex: codex, droid: droid}
   end
 
   defp normalize_keys(value) when is_map(value) do
@@ -483,6 +588,27 @@ defmodule SymphonyElixir.Config.Schema do
 
   defp normalize_optional_map(nil), do: nil
   defp normalize_optional_map(value) when is_map(value), do: normalize_keys(value)
+
+  defp normalize_droid_command(command) when is_binary(command) do
+    case String.trim(command) do
+      "" -> "droid"
+      trimmed -> trimmed
+    end
+  end
+
+  defp normalize_droid_command(_command), do: "droid"
+
+  defp normalize_droid_model(model) when is_binary(model), do: String.trim(model)
+  defp normalize_droid_model(model), do: model
+
+  defp normalize_optional_droid_model(model, fallback) when is_binary(model) do
+    case String.trim(model) do
+      "" -> normalize_droid_model(fallback)
+      trimmed -> trimmed
+    end
+  end
+
+  defp normalize_optional_droid_model(_model, fallback), do: normalize_droid_model(fallback)
 
   defp normalize_key(value) when is_atom(value), do: Atom.to_string(value)
   defp normalize_key(value), do: to_string(value)
