@@ -1,6 +1,6 @@
 defmodule SymphonyElixir.Orchestrator do
   @moduledoc """
-  Polls Linear and dispatches repository copies to Codex-backed workers.
+  Polls Linear and dispatches repository copies to runtime-backed workers.
   """
 
   use GenServer
@@ -143,7 +143,8 @@ defmodule SymphonyElixir.Orchestrator do
                 identifier: running_entry.identifier,
                 delay_type: :continuation,
                 worker_host: Map.get(running_entry, :worker_host),
-                workspace_path: Map.get(running_entry, :workspace_path)
+                workspace_path: Map.get(running_entry, :workspace_path),
+                runtime_adapter: Map.get(running_entry, :runtime_adapter)
               })
 
             _ ->
@@ -155,7 +156,8 @@ defmodule SymphonyElixir.Orchestrator do
                 identifier: running_entry.identifier,
                 error: "agent exited: #{inspect(reason)}",
                 worker_host: Map.get(running_entry, :worker_host),
-                workspace_path: Map.get(running_entry, :workspace_path)
+                workspace_path: Map.get(running_entry, :workspace_path),
+                runtime_adapter: Map.get(running_entry, :runtime_adapter)
               })
           end
 
@@ -177,6 +179,7 @@ defmodule SymphonyElixir.Orchestrator do
           running_entry
           |> maybe_put_runtime_value(:worker_host, runtime_info[:worker_host])
           |> maybe_put_runtime_value(:workspace_path, runtime_info[:workspace_path])
+          |> maybe_put_runtime_value(:runtime_adapter, runtime_info[:runtime_adapter])
 
         notify_dashboard()
         {:noreply, %{state | running: Map.put(running, issue_id, updated_running_entry)}}
@@ -257,8 +260,14 @@ defmodule SymphonyElixir.Orchestrator do
 
   defp log_poll_error(:missing_tracker_kind), do: Logger.error("Tracker kind missing in WORKFLOW.md")
 
+  defp log_poll_error(:missing_runtime_adapter), do: Logger.error("Runtime adapter missing in WORKFLOW.md")
+
   defp log_poll_error({:unsupported_tracker_kind, kind}) do
     Logger.error("Unsupported tracker kind in WORKFLOW.md: #{inspect(kind)}")
+  end
+
+  defp log_poll_error({:unsupported_runtime_adapter, adapter}) do
+    Logger.error("Unsupported runtime adapter in WORKFLOW.md: #{inspect(adapter)}")
   end
 
   defp log_poll_error({:invalid_workflow_config, message}) do
@@ -494,7 +503,8 @@ defmodule SymphonyElixir.Orchestrator do
       |> terminate_running_issue(issue_id, false)
       |> schedule_issue_retry(issue_id, next_attempt, %{
         identifier: identifier,
-        error: "stalled for #{elapsed_ms}ms without codex activity"
+        error: "stalled for #{elapsed_ms}ms without runtime activity",
+        runtime_adapter: Map.get(running_entry, :runtime_adapter)
       })
     else
       state
@@ -722,6 +732,7 @@ defmodule SymphonyElixir.Orchestrator do
             issue: issue,
             worker_host: worker_host,
             workspace_path: nil,
+            runtime_adapter: Config.runtime_adapter(),
             session_id: nil,
             last_codex_message: nil,
             last_codex_timestamp: nil,
@@ -752,7 +763,8 @@ defmodule SymphonyElixir.Orchestrator do
         schedule_issue_retry(state, issue.id, next_attempt, %{
           identifier: issue.identifier,
           error: "failed to spawn agent: #{inspect(reason)}",
-          worker_host: worker_host
+          worker_host: worker_host,
+          runtime_adapter: Config.runtime_adapter()
         })
     end
   end
@@ -797,6 +809,7 @@ defmodule SymphonyElixir.Orchestrator do
     error = pick_retry_error(previous_retry, metadata)
     worker_host = pick_retry_worker_host(previous_retry, metadata)
     workspace_path = pick_retry_workspace_path(previous_retry, metadata)
+    runtime_adapter = pick_retry_runtime_adapter(previous_retry, metadata)
 
     if is_reference(old_timer) do
       Process.cancel_timer(old_timer)
@@ -819,7 +832,8 @@ defmodule SymphonyElixir.Orchestrator do
             identifier: identifier,
             error: error,
             worker_host: worker_host,
-            workspace_path: workspace_path
+            workspace_path: workspace_path,
+            runtime_adapter: runtime_adapter
           })
     }
   end
@@ -831,7 +845,8 @@ defmodule SymphonyElixir.Orchestrator do
           identifier: Map.get(retry_entry, :identifier),
           error: Map.get(retry_entry, :error),
           worker_host: Map.get(retry_entry, :worker_host),
-          workspace_path: Map.get(retry_entry, :workspace_path)
+          workspace_path: Map.get(retry_entry, :workspace_path),
+          runtime_adapter: Map.get(retry_entry, :runtime_adapter)
         }
 
         {:ok, attempt, metadata, %{state | retry_attempts: Map.delete(state.retry_attempts, issue_id)}}
@@ -977,6 +992,10 @@ defmodule SymphonyElixir.Orchestrator do
 
   defp pick_retry_workspace_path(previous_retry, metadata) do
     metadata[:workspace_path] || Map.get(previous_retry, :workspace_path)
+  end
+
+  defp pick_retry_runtime_adapter(previous_retry, metadata) do
+    metadata[:runtime_adapter] || Map.get(previous_retry, :runtime_adapter) || Config.runtime_adapter()
   end
 
   defp maybe_put_runtime_value(running_entry, _key, nil), do: running_entry
@@ -1126,6 +1145,7 @@ defmodule SymphonyElixir.Orchestrator do
           issue_id: issue_id,
           identifier: metadata.identifier,
           state: metadata.issue.state,
+          runtime_adapter: Map.get(metadata, :runtime_adapter) || config.runtime.adapter,
           worker_host: Map.get(metadata, :worker_host),
           workspace_path: Map.get(metadata, :workspace_path),
           session_id: metadata.session_id,
@@ -1152,6 +1172,7 @@ defmodule SymphonyElixir.Orchestrator do
           due_in_ms: max(0, due_at_ms - now_ms),
           identifier: Map.get(retry, :identifier),
           error: Map.get(retry, :error),
+          runtime_adapter: Map.get(retry, :runtime_adapter) || config.runtime.adapter,
           worker_host: Map.get(retry, :worker_host),
           workspace_path: Map.get(retry, :workspace_path)
         }
@@ -1253,7 +1274,9 @@ defmodule SymphonyElixir.Orchestrator do
   defp poll_error_type(:missing_linear_api_token), do: :configuration_error
   defp poll_error_type(:missing_linear_issue_scope), do: :configuration_error
   defp poll_error_type(:missing_tracker_kind), do: :configuration_error
+  defp poll_error_type(:missing_runtime_adapter), do: :configuration_error
   defp poll_error_type({:unsupported_tracker_kind, _kind}), do: :configuration_error
+  defp poll_error_type({:unsupported_runtime_adapter, _adapter}), do: :configuration_error
   defp poll_error_type({:invalid_workflow_config, _message}), do: :configuration_error
   defp poll_error_type({:missing_workflow_file, _path, _reason}), do: :configuration_error
   defp poll_error_type(:workflow_front_matter_not_a_map), do: :configuration_error
@@ -1266,7 +1289,7 @@ defmodule SymphonyElixir.Orchestrator do
     %{
       service_cwd: cwd,
       workflow_path: Workflow.workflow_file_path(),
-      runtime_adapter: "codex",
+      runtime_adapter: config.runtime.adapter,
       codex_command: config.codex.command,
       worker_ssh_hosts: config.worker.ssh_hosts,
       branch: git_metadata(cwd, ["branch", "--show-current"]),
@@ -1310,6 +1333,7 @@ defmodule SymphonyElixir.Orchestrator do
         last_codex_timestamp: timestamp,
         last_codex_message: summarize_codex_update(update),
         session_id: session_id_for_update(running_entry.session_id, update),
+        runtime_adapter: runtime_adapter_for_update(Map.get(running_entry, :runtime_adapter), update),
         last_codex_event: event,
         codex_app_server_pid: codex_app_server_pid_for_update(codex_app_server_pid, update),
         codex_input_tokens: codex_input_tokens + token_delta.input_tokens,
@@ -1341,6 +1365,12 @@ defmodule SymphonyElixir.Orchestrator do
     do: session_id
 
   defp session_id_for_update(existing, _update), do: existing
+
+  defp runtime_adapter_for_update(_existing, %{runtime_adapter: runtime_adapter})
+       when is_binary(runtime_adapter),
+       do: runtime_adapter
+
+  defp runtime_adapter_for_update(existing, _update), do: existing
 
   defp turn_count_for_update(existing_count, existing_session_id, %{
          event: :session_started,

@@ -1008,6 +1008,8 @@ defmodule SymphonyElixir.WorkspaceAndConfigTest do
   test "config supports per-state max concurrent agent overrides" do
     workflow = """
     ---
+    runtime:
+      adapter: codex
     agent:
       max_concurrent_agents: 10
       max_concurrent_agents_by_state:
@@ -1104,7 +1106,8 @@ defmodule SymphonyElixir.WorkspaceAndConfigTest do
     assert {:ok, settings} =
              Schema.parse(%{
                tracker: %{api_key: "$#{missing_secret_env}"},
-               workspace: %{root: ""}
+               workspace: %{root: ""},
+               codex: %{}
              })
 
     assert settings.tracker.api_key == "fallback-linear-token"

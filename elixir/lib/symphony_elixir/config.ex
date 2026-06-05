@@ -25,6 +25,7 @@ defmodule SymphonyElixir.Config do
           thread_sandbox: String.t(),
           turn_sandbox_policy: map()
         }
+  @type runtime_adapter :: String.t()
 
   @spec settings() :: {:ok, Schema.t()} | {:error, term()}
   def settings do
@@ -83,6 +84,11 @@ defmodule SymphonyElixir.Config do
     end
   end
 
+  @spec runtime_adapter() :: runtime_adapter()
+  def runtime_adapter do
+    settings!().runtime.adapter
+  end
+
   @spec server_port() :: non_neg_integer() | nil
   def server_port do
     case Application.get_env(:symphony_elixir, :server_port_override) do
@@ -115,6 +121,12 @@ defmodule SymphonyElixir.Config do
   end
 
   defp validate_semantics(settings) do
+    with :ok <- validate_tracker_semantics(settings) do
+      validate_runtime_semantics(settings)
+    end
+  end
+
+  defp validate_tracker_semantics(settings) do
     cond do
       is_nil(settings.tracker.kind) ->
         {:error, :missing_tracker_kind}
@@ -128,6 +140,19 @@ defmodule SymphonyElixir.Config do
       settings.tracker.kind == "linear" and
           not (present_string?(settings.tracker.project_slug) or present_string?(settings.tracker.team_key)) ->
         {:error, :missing_linear_issue_scope}
+
+      true ->
+        :ok
+    end
+  end
+
+  defp validate_runtime_semantics(settings) do
+    cond do
+      not present_string?(settings.runtime.adapter) ->
+        {:error, :missing_runtime_adapter}
+
+      settings.runtime.adapter not in ["codex", "droid"] ->
+        {:error, {:unsupported_runtime_adapter, settings.runtime.adapter}}
 
       true ->
         :ok

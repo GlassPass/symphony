@@ -153,6 +153,68 @@ defmodule SymphonyElixir.Config.Schema do
     end
   end
 
+  defmodule Runtime do
+    @moduledoc false
+    use Ecto.Schema
+    import Ecto.Changeset
+
+    @primary_key false
+    @valid_adapters ["codex", "droid"]
+
+    embedded_schema do
+      field(:adapter, :string)
+      field(:kind, :string)
+    end
+
+    @spec changeset(%__MODULE__{}, map()) :: Ecto.Changeset.t()
+    def changeset(schema, attrs) do
+      schema
+      |> cast(attrs, [:adapter, :kind], empty_values: [])
+      |> validate_adapter_alias()
+      |> normalize_adapter()
+      |> validate_required([:adapter])
+      |> validate_inclusion(:adapter, @valid_adapters)
+    end
+
+    defp validate_adapter_alias(changeset) do
+      adapter = normalize_adapter_value(get_field(changeset, :adapter))
+      kind = normalize_adapter_value(get_field(changeset, :kind))
+
+      if is_binary(adapter) and is_binary(kind) and adapter != kind do
+        add_error(changeset, :kind, "must match adapter")
+      else
+        changeset
+      end
+    end
+
+    defp normalize_adapter(changeset) do
+      adapter =
+        get_field(changeset, :adapter)
+        |> normalize_adapter_value()
+
+      kind =
+        get_field(changeset, :kind)
+        |> normalize_adapter_value()
+
+      case adapter || kind do
+        nil -> changeset
+        normalized -> put_change(changeset, :adapter, normalized)
+      end
+    end
+
+    defp normalize_adapter_value(value) when is_binary(value) do
+      value
+      |> String.trim()
+      |> String.downcase()
+      |> case do
+        "" -> nil
+        normalized -> normalized
+      end
+    end
+
+    defp normalize_adapter_value(_value), do: nil
+  end
+
   defmodule Codex do
     @moduledoc false
     use Ecto.Schema
@@ -270,6 +332,7 @@ defmodule SymphonyElixir.Config.Schema do
     embeds_one(:workspace, Workspace, on_replace: :update, defaults_to_struct: true)
     embeds_one(:worker, Worker, on_replace: :update, defaults_to_struct: true)
     embeds_one(:agent, Agent, on_replace: :update, defaults_to_struct: true)
+    embeds_one(:runtime, Runtime, on_replace: :update, defaults_to_struct: true)
     embeds_one(:codex, Codex, on_replace: :update, defaults_to_struct: true)
     embeds_one(:hooks, Hooks, on_replace: :update, defaults_to_struct: true)
     embeds_one(:observability, Observability, on_replace: :update, defaults_to_struct: true)
@@ -278,9 +341,12 @@ defmodule SymphonyElixir.Config.Schema do
 
   @spec parse(map()) :: {:ok, %__MODULE__{}} | {:error, {:invalid_workflow_config, String.t()}}
   def parse(config) when is_map(config) do
-    config
-    |> normalize_keys()
+    normalized_config = normalize_keys(config)
+    runtime_config_present? = Map.has_key?(normalized_config, "runtime")
+
+    normalized_config
     |> drop_nil_values()
+    |> normalize_runtime_config(runtime_config_present?)
     |> changeset()
     |> apply_action(:validate)
     |> case do
@@ -362,10 +428,27 @@ defmodule SymphonyElixir.Config.Schema do
     |> cast_embed(:workspace, with: &Workspace.changeset/2)
     |> cast_embed(:worker, with: &Worker.changeset/2)
     |> cast_embed(:agent, with: &Agent.changeset/2)
+    |> cast_embed(:runtime, with: &Runtime.changeset/2)
     |> cast_embed(:codex, with: &Codex.changeset/2)
     |> cast_embed(:hooks, with: &Hooks.changeset/2)
     |> cast_embed(:observability, with: &Observability.changeset/2)
     |> cast_embed(:server, with: &Server.changeset/2)
+  end
+
+  defp normalize_runtime_config(config, true) when is_map(config) do
+    if Map.has_key?(config, "runtime") do
+      config
+    else
+      Map.put(config, "runtime", %{})
+    end
+  end
+
+  defp normalize_runtime_config(config, false) when is_map(config) do
+    if Map.has_key?(config, "codex") do
+      Map.put(config, "runtime", %{"adapter" => "codex"})
+    else
+      Map.put(config, "runtime", %{})
+    end
   end
 
   defp finalize_settings(settings) do

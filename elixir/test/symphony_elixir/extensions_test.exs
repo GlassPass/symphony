@@ -348,6 +348,7 @@ defmodule SymphonyElixir.ExtensionsTest do
                  "issue_id" => "issue-http",
                  "issue_identifier" => "MT-HTTP",
                  "state" => "In Progress",
+                 "runtime_adapter" => "codex",
                  "worker_host" => nil,
                  "workspace_path" => nil,
                  "session_id" => "thread-http",
@@ -373,6 +374,7 @@ defmodule SymphonyElixir.ExtensionsTest do
                  "attempt" => 2,
                  "due_at" => state_payload["retrying"] |> List.first() |> Map.fetch!("due_at"),
                  "error" => "boom",
+                 "runtime_adapter" => "codex",
                  "worker_host" => nil,
                  "workspace_path" => nil
                }
@@ -431,6 +433,7 @@ defmodule SymphonyElixir.ExtensionsTest do
              "running" => %{
                "worker_host" => nil,
                "workspace_path" => nil,
+               "runtime_adapter" => "codex",
                "session_id" => "thread-http",
                "turn_count" => 7,
                "state" => "In Progress",
@@ -608,6 +611,7 @@ defmodule SymphonyElixir.ExtensionsTest do
           issue_id: "issue-http",
           identifier: "MT-HTTP",
           state: "In Progress",
+          runtime_adapter: "codex",
           session_id: "thread-http",
           turn_count: 8,
           last_codex_event: :notification,
@@ -737,6 +741,7 @@ defmodule SymphonyElixir.ExtensionsTest do
           issue_id: "issue-http",
           identifier: "MT-HTTP",
           state: "In Progress",
+          runtime_adapter: "codex",
           session_id: "thread-http",
           turn_count: 7,
           codex_app_server_pid: nil,
@@ -762,7 +767,8 @@ defmodule SymphonyElixir.ExtensionsTest do
           identifier: "MT-RETRY",
           attempt: 2,
           due_in_ms: 2_000,
-          error: "boom"
+          error: "boom",
+          runtime_adapter: "codex"
         }
       ],
       codex_totals: %{input_tokens: 4, output_tokens: 8, total_tokens: 12, seconds_running: 42.5},
