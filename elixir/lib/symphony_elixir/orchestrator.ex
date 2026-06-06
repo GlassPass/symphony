@@ -7,7 +7,7 @@ defmodule SymphonyElixir.Orchestrator do
   require Logger
   import Bitwise, only: [<<<: 2]
 
-  alias SymphonyElixir.{AgentRunner, Config, StatusDashboard, Tracker, Workflow, Workspace}
+  alias SymphonyElixir.{AgentRunner, Config, Runtime, StatusDashboard, Tracker, Workflow, Workspace}
   alias SymphonyElixir.Config.Schema
   alias SymphonyElixir.Linear.Issue
 
@@ -538,6 +538,8 @@ defmodule SymphonyElixir.Orchestrator do
         state = record_session_completion_totals(state, running_entry)
         worker_host = Map.get(running_entry, :worker_host)
 
+        stop_runtime_session(running_entry)
+
         if cleanup_workspace do
           cleanup_issue_workspace(identifier, worker_host)
         end
@@ -561,6 +563,20 @@ defmodule SymphonyElixir.Orchestrator do
         release_issue_claim(state, issue_id)
     end
   end
+
+  defp stop_runtime_session(%{runtime_adapter: "droid"} = running_entry) do
+    Runtime.stop_session(running_entry)
+  rescue
+    error ->
+      Logger.debug("Failed to stop Droid runtime session during task teardown: #{Exception.message(error)}")
+      :ok
+  catch
+    kind, reason ->
+      Logger.debug("Failed to stop Droid runtime session during task teardown: #{inspect({kind, reason})}")
+      :ok
+  end
+
+  defp stop_runtime_session(_running_entry), do: :ok
 
   defp reconcile_stalled_running_issues(%State{} = state) do
     timeout_ms = config_runtime_stall_timeout_ms(state.config)

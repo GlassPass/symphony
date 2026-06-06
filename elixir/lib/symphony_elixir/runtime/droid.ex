@@ -12,10 +12,14 @@ defmodule SymphonyElixir.Runtime.Droid do
   @exit_marker "__SYMPHONY_DROID_EXIT__"
 
   @type session :: %{
-          runtime_adapter: String.t(),
-          workspace: Path.t(),
-          worker_host: String.t() | nil,
-          session_root_id: String.t()
+          required(:runtime_adapter) => String.t(),
+          optional(:workspace) => Path.t(),
+          optional(:worker_host) => String.t() | nil,
+          optional(:session_root_id) => String.t(),
+          optional(:session_id) => String.t(),
+          optional(:log_path) => Path.t(),
+          optional(:pid_path) => Path.t(),
+          optional(:port) => port()
         }
 
   @spec start_session(Path.t(), keyword()) :: {:ok, session()} | {:error, term()}
@@ -51,6 +55,15 @@ defmodule SymphonyElixir.Runtime.Droid do
   end
 
   @spec stop_session(session()) :: :ok
+  def stop_session(session) when is_map(session) do
+    session
+    |> cleanup_context_from_session()
+    |> stop_cleanup_context()
+
+    clear_active_cleanup_context(session)
+    :ok
+  end
+
   def stop_session(_session), do: :ok
 
   defp run_droid_exec(session, settings, prompt, issue, attempt, session_id, on_message) do
@@ -77,6 +90,7 @@ defmodule SymphonyElixir.Runtime.Droid do
 
     case start_port(session, settings, argv, log_path, issue, session_id) do
       {:ok, port} ->
+        track_active_cleanup_context(session, Map.put(cleanup_context, :port, port))
         await_completion(port, settings.turn_timeout_ms, "", started_at_ms, metadata, on_message, cleanup_context)
 
       {:error, reason} ->
@@ -678,6 +692,79 @@ defmodule SymphonyElixir.Runtime.Droid do
     Process.sleep(@termination_grace_ms)
     pids |> Enum.filter(&process_alive?/1) |> terminate_pids("KILL")
   end
+
+  defp stop_cleanup_context(%{port: port} = cleanup_context) when is_port(port) do
+    cleanup_context =
+      cleanup_context
+      |> Map.delete(:port)
+
+    stop_port(port, cleanup_context)
+  end
+
+  defp stop_cleanup_context(%{} = cleanup_context), do: cleanup_droid_tree(cleanup_context)
+  defp stop_cleanup_context(_cleanup_context), do: :ok
+
+  defp cleanup_context_from_session(%{pid_path: pid_path, session_id: session_id} = session)
+       when is_binary(pid_path) and is_binary(session_id) and session_id != "" do
+    session
+    |> base_cleanup_context(pid_path, session_id)
+    |> maybe_put_cleanup_port(session)
+  end
+
+  defp cleanup_context_from_session(%{log_path: log_path, session_id: session_id} = session)
+       when is_binary(log_path) and is_binary(session_id) and session_id != "" do
+    session
+    |> base_cleanup_context(droid_pid_path(log_path), session_id)
+    |> maybe_put_cleanup_port(session)
+  end
+
+  defp cleanup_context_from_session(%{session_root_id: session_root_id})
+       when is_binary(session_root_id) and session_root_id != "" do
+    Process.get(active_cleanup_context_key(session_root_id))
+  end
+
+  defp cleanup_context_from_session(_session), do: nil
+
+  defp base_cleanup_context(session, pid_path, session_id) do
+    %{
+      worker_host: cleanup_worker_host(session),
+      pid_path: pid_path,
+      session_id: session_id
+    }
+  end
+
+  defp cleanup_worker_host(%{worker_host: worker_host}) when is_binary(worker_host) do
+    case String.trim(worker_host) do
+      "" -> nil
+      trimmed -> trimmed
+    end
+  end
+
+  defp cleanup_worker_host(_session), do: nil
+
+  defp maybe_put_cleanup_port(cleanup_context, %{port: port}) when is_port(port) do
+    Map.put(cleanup_context, :port, port)
+  end
+
+  defp maybe_put_cleanup_port(cleanup_context, _session), do: cleanup_context
+
+  defp track_active_cleanup_context(%{session_root_id: session_root_id}, cleanup_context)
+       when is_binary(session_root_id) and session_root_id != "" and is_map(cleanup_context) do
+    Process.put(active_cleanup_context_key(session_root_id), cleanup_context)
+    :ok
+  end
+
+  defp track_active_cleanup_context(_session, _cleanup_context), do: :ok
+
+  defp clear_active_cleanup_context(%{session_root_id: session_root_id})
+       when is_binary(session_root_id) and session_root_id != "" do
+    Process.delete(active_cleanup_context_key(session_root_id))
+    :ok
+  end
+
+  defp clear_active_cleanup_context(_session), do: :ok
+
+  defp active_cleanup_context_key(session_root_id), do: {__MODULE__, :active_cleanup_context, session_root_id}
 
   defp cleanup_droid_tree(%{worker_host: worker_host, pid_path: pid_path, session_id: session_id})
        when is_binary(worker_host) and is_binary(pid_path) and is_binary(session_id) do

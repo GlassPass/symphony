@@ -1499,6 +1499,242 @@ defmodule SymphonyElixir.OrchestratorStatusTest do
     assert remaining_ms <= 10_500
   end
 
+  test "orchestrator droid stall timeout cleans SSH process tree before retry diagnostics" do
+    test_root =
+      Path.join(
+        System.tmp_dir!(),
+        "symphony-elixir-droid-stall-cleanup-#{System.unique_integer([:positive])}"
+      )
+
+    previous_path = System.get_env("PATH")
+    previous_ssh_config = System.get_env("SYMPHONY_SSH_CONFIG")
+
+    on_exit(fn ->
+      restore_env("PATH", previous_path)
+      restore_env("SYMPHONY_SSH_CONFIG", previous_ssh_config)
+    end)
+
+    parent_pid_file = Path.join(test_root, "remote-parent.pid")
+    child_pid_file = Path.join(test_root, "remote-child.pid")
+    sentinel_pid_file = Path.join(test_root, "sentinel.pid")
+
+    try do
+      Application.put_env(:symphony_elixir, :memory_tracker_issues, [])
+
+      trace_file = Path.join(test_root, "ssh.trace")
+      fake_ssh = Path.join(test_root, "ssh")
+      workspace_root = Path.join(test_root, "remote-workspaces")
+      workspace = Path.join(workspace_root, "DEV-STALL")
+      session_id = "droid-DEV-STALL-stall-timeout"
+      log_path = Path.join([workspace, ".symphony", "droid", "DEV-STALL-#{session_id}.log"])
+      pid_path = Path.rootname(log_path) <> ".pid"
+
+      File.mkdir_p!(Path.dirname(pid_path))
+      System.put_env("PATH", test_root <> ":" <> (previous_path || ""))
+      System.delete_env("SYMPHONY_SSH_CONFIG")
+
+      sentinel_pid = start_stubborn_process!(sentinel_pid_file, "symphony-unrelated-sentinel")
+      assert_process_alive_eventually(sentinel_pid)
+
+      {_, 0} =
+        System.cmd("sh", [
+          "-c",
+          """
+          sh -c 'trap "" HUP TERM
+          (trap "" HUP TERM; while true; do sleep 1; done) &
+          printf "%s\\n" "$!" > "$1"
+          wait' droid-stall-parent "#{child_pid_file}" >/dev/null 2>&1 &
+          printf "%s\\n" "$!" > "#{parent_pid_file}"
+          """
+        ])
+
+      parent_pid = wait_for_pid_file!(parent_pid_file)
+      child_pid = wait_for_pid_file!(child_pid_file)
+      assert_process_alive_eventually(parent_pid)
+      assert_process_alive_eventually(child_pid)
+
+      File.write!(pid_path, "#{parent_pid}\n#{session_id}\n")
+
+      File.write!(fake_ssh, """
+      #!/bin/sh
+      printf 'ARGV:%s\\n' "$*" >> "#{trace_file}"
+      last_arg=""
+      for arg do
+        last_arg="$arg"
+      done
+
+      case "$last_arg" in
+        *__SYMPHONY_DROID_REMOTE_CLEANUP__*)
+          eval "$last_arg"
+          exit $?
+          ;;
+      esac
+
+      exit 0
+      """)
+
+      File.chmod!(fake_ssh, 0o755)
+
+      write_workflow_file!(Workflow.workflow_file_path(),
+        tracker_kind: "memory",
+        runtime_adapter: "droid",
+        workspace_root: workspace_root,
+        worker_ssh_hosts: ["gp-agent@localhost"],
+        droid_command: "droid",
+        droid_turn_timeout_ms: 60_000,
+        droid_stall_timeout_ms: 50,
+        max_retry_backoff_ms: 10_000,
+        poll_interval_ms: 60_000
+      )
+
+      assert Config.settings!().droid.stall_timeout_ms == 50
+      assert Config.settings!().droid.turn_timeout_ms == 60_000
+
+      issue_id = "issue-droid-stall-cleanup"
+      issue = %Issue{id: issue_id, identifier: "DEV-STALL", state: "In Progress", assigned_to_worker: true}
+      orchestrator_name = Module.concat(__MODULE__, :DroidStallCleanupOrchestrator)
+      {:ok, pid} = Orchestrator.start_link(name: orchestrator_name)
+
+      on_exit(fn ->
+        if Process.alive?(pid) do
+          Process.exit(pid, :normal)
+        end
+      end)
+
+      worker_pid =
+        spawn(fn ->
+          receive do
+            :done -> :ok
+          end
+        end)
+
+      on_exit(fn ->
+        if Process.alive?(worker_pid) do
+          Process.exit(worker_pid, :kill)
+        end
+      end)
+
+      stale_activity_at = DateTime.add(DateTime.utc_now(), -5, :second)
+      initial_state = :sys.get_state(pid)
+
+      running_entry = %{
+        pid: worker_pid,
+        ref: make_ref(),
+        identifier: issue.identifier,
+        issue: issue,
+        worker_host: "gp-agent@localhost",
+        workspace_path: workspace,
+        runtime_adapter: "droid",
+        phase: "implementation",
+        status: "running",
+        session_id: session_id,
+        last_codex_message: nil,
+        last_codex_timestamp: stale_activity_at,
+        last_codex_event: :session_started,
+        codex_app_server_pid: nil,
+        codex_input_tokens: 0,
+        codex_output_tokens: 0,
+        codex_total_tokens: 0,
+        codex_last_reported_input_tokens: 0,
+        codex_last_reported_output_tokens: 0,
+        codex_last_reported_total_tokens: 0,
+        model_id: "custom:CLIProxyAPI-Codex-GPT-5.5-0",
+        log_path: log_path,
+        exit_code: nil,
+        duration_ms: nil,
+        droid_command: "droid",
+        droid_argv: [
+          "exec",
+          "--cwd",
+          workspace,
+          "--output-format",
+          "json",
+          "--model",
+          "custom:CLIProxyAPI-Codex-GPT-5.5-0",
+          "[prompt redacted]"
+        ],
+        execution_identity: %{
+          whoami: "gp-agent",
+          home: "/Users/gp-agent",
+          pwd: workspace,
+          gp_instance: "11",
+          issue_identifier: "DEV-STALL",
+          run_id: session_id,
+          droid_path: "/Users/gp-agent/.local/bin/droid",
+          process_owner: "gp-agent"
+        },
+        branch: "gp-agent/DEV-STALL",
+        failure_reason: nil,
+        timeout_reason: nil,
+        turn_count: 1,
+        retry_attempt: 1,
+        started_at: stale_activity_at
+      }
+
+      :sys.replace_state(pid, fn _ ->
+        %{
+          initial_state
+          | running: %{issue_id => running_entry},
+            claimed: MapSet.put(initial_state.claimed, issue_id)
+        }
+      end)
+
+      send(pid, :run_poll_cycle)
+
+      snapshot =
+        wait_for_snapshot(
+          pid,
+          fn
+            %{retrying: [%{issue_id: ^issue_id, status: "timed_out"}]} -> true
+            _ -> false
+          end,
+          1_000
+        )
+
+      refute Process.alive?(worker_pid)
+      refute_process_alive_eventually(parent_pid)
+      refute_process_alive_eventually(child_pid)
+      assert process_alive?(sentinel_pid)
+      refute File.exists?(pid_path)
+
+      trace = File.read!(trace_file)
+      assert trace =~ "gp-agent@localhost bash -lc"
+      assert trace =~ "__SYMPHONY_DROID_REMOTE_CLEANUP__"
+      assert trace =~ pid_path
+
+      assert [
+               %{
+                 issue_id: ^issue_id,
+                 attempt: 2,
+                 identifier: "DEV-STALL",
+                 status: "timed_out",
+                 error: "stalled for " <> _,
+                 timeout_reason: "stalled for " <> _,
+                 duration_ms: duration_ms,
+                 runtime_adapter: "droid",
+                 worker_host: "gp-agent@localhost",
+                 workspace_path: ^workspace,
+                 model_id: "custom:CLIProxyAPI-Codex-GPT-5.5-0",
+                 log_path: ^log_path,
+                 session_id: ^session_id,
+                 droid_command: "droid",
+                 droid_argv: ["exec", "--cwd", ^workspace, "--output-format", "json" | _],
+                 execution_identity: %{whoami: "gp-agent", issue_identifier: "DEV-STALL"},
+                 branch: "gp-agent/DEV-STALL",
+                 failure_reason: nil
+               }
+             ] = snapshot.retrying
+
+      assert is_integer(duration_ms)
+      assert duration_ms >= 50
+    after
+      cleanup_pid_file(sentinel_pid_file)
+      cleanup_pid_file(child_pid_file)
+      cleanup_pid_file(parent_pid_file)
+      File.rm_rf(test_root)
+    end
+  end
+
   test "status dashboard renders offline marker to terminal" do
     rendered =
       ExUnit.CaptureIO.capture_io(fn ->
@@ -2259,6 +2495,94 @@ defmodule SymphonyElixir.OrchestratorStatusTest do
   end
 
   defp wait_for_bound_port(0), do: flunk("HTTP server did not bind a port")
+
+  defp start_stubborn_process!(pid_file, process_name) do
+    {pid, 0} =
+      System.cmd("sh", [
+        "-c",
+        """
+        sh -c 'trap "" HUP TERM
+        while true; do sleep 1; done' #{process_name} >/dev/null 2>&1 &
+        pid="$!"
+        printf "%s\\n" "$pid" > "#{pid_file}"
+        printf "%s\\n" "$pid"
+        """
+      ])
+
+    pid = String.trim(pid)
+    assert pid =~ ~r/^\d+$/
+    pid
+  end
+
+  defp wait_for_pid_file!(path, attempts \\ 20)
+
+  defp wait_for_pid_file!(path, attempts) when attempts > 0 do
+    case File.read(path) do
+      {:ok, contents} ->
+        contents
+        |> String.trim()
+        |> tap(fn pid -> assert pid =~ ~r/^\d+$/ end)
+
+      {:error, _reason} ->
+        Process.sleep(25)
+        wait_for_pid_file!(path, attempts - 1)
+    end
+  end
+
+  defp wait_for_pid_file!(path, 0), do: flunk("pid file was not written: #{path}")
+
+  defp refute_process_alive_eventually(pid, attempts \\ 20)
+
+  defp refute_process_alive_eventually(pid, attempts) when attempts > 0 do
+    if process_alive?(pid) do
+      Process.sleep(25)
+      refute_process_alive_eventually(pid, attempts - 1)
+    else
+      refute process_alive?(pid)
+    end
+  end
+
+  defp refute_process_alive_eventually(pid, 0), do: refute(process_alive?(pid), "expected pid #{pid} to be stopped")
+
+  defp assert_process_alive_eventually(pid, attempts \\ 20)
+
+  defp assert_process_alive_eventually(pid, attempts) when attempts > 0 do
+    if process_alive?(pid) do
+      assert process_alive?(pid)
+    else
+      Process.sleep(25)
+      assert_process_alive_eventually(pid, attempts - 1)
+    end
+  end
+
+  defp assert_process_alive_eventually(pid, 0), do: assert(process_alive?(pid), "expected pid #{pid} to be alive")
+
+  defp process_alive?(pid) when is_binary(pid) do
+    case System.cmd("kill", ["-0", pid], stderr_to_stdout: true) do
+      {_output, 0} -> true
+      {_output, _status} -> false
+    end
+  end
+
+  defp cleanup_pid_file(path) do
+    case File.read(path) do
+      {:ok, contents} ->
+        contents
+        |> String.trim()
+        |> kill_pid()
+
+      {:error, _reason} ->
+        :ok
+    end
+  end
+
+  defp kill_pid(pid) when is_binary(pid) do
+    if pid =~ ~r/^\d+$/ and process_alive?(pid) do
+      System.cmd("kill", ["-KILL", pid], stderr_to_stdout: true)
+    end
+
+    :ok
+  end
 
   defp do_wait_for_snapshot(pid, predicate, deadline_ms) do
     snapshot = GenServer.call(pid, :snapshot)
