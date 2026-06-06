@@ -187,6 +187,7 @@ defmodule SymphonyElixirWeb.DashboardLive do
                       <div class="session-stack detail-stack">
                         <span class="mono"><%= text_or_na(entry.model_id) %></span>
                         <%= if entry.run_id do %>
+                          <span class="muted mono"><%= text_or_na(entry.run_id) %></span>
                           <button
                             type="button"
                             class="subtle-button"

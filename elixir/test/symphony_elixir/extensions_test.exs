@@ -792,6 +792,44 @@ defmodule SymphonyElixir.ExtensionsTest do
     end)
   end
 
+  test "dashboard liveview exposes runtime row metadata as visible text matching api payloads" do
+    orchestrator_name = Module.concat(__MODULE__, :VisibleRuntimeDashboardOrchestrator)
+
+    {:ok, _pid} =
+      StaticOrchestrator.start_link(
+        name: orchestrator_name,
+        snapshot: visible_runtime_snapshot()
+      )
+
+    start_test_endpoint(orchestrator: orchestrator_name, snapshot_timeout_ms: 50)
+
+    state_payload = json_response(get(build_conn(), "/api/v1/state"), 200)
+    api_entries_by_issue = api_runtime_rows_by_issue(state_payload)
+
+    {:ok, _view, html} = live(build_conn(), "/")
+
+    for issue_identifier <- ["MT-QUEUED", "MT-RUNNING", "MT-FAILED", "MT-TIMEOUT"] do
+      api_entry = Map.fetch!(api_entries_by_issue, issue_identifier)
+      row_text = html |> dashboard_row_for_issue!(issue_identifier) |> visible_text()
+
+      for value <- required_visible_runtime_values(api_entry) do
+        assert row_text =~ value
+      end
+    end
+
+    running_model_run_cell =
+      html
+      |> dashboard_row_for_issue!("MT-RUNNING")
+      |> Floki.find("td")
+      |> Enum.at(3)
+
+    assert visible_text(running_model_run_cell) =~ "visible-running-run-id"
+    assert visible_text(running_model_run_cell) =~ "Copy ID"
+
+    assert [{"button", copy_button_attrs, _children}] = Floki.find(running_model_run_cell, "button")
+    assert {"data-copy", "visible-running-run-id"} in copy_button_attrs
+  end
+
   test "dashboard liveview renders an unavailable state without crashing" do
     start_test_endpoint(
       orchestrator: Module.concat(__MODULE__, :MissingDashboardOrchestrator),
@@ -991,6 +1029,195 @@ defmodule SymphonyElixir.ExtensionsTest do
       },
       rate_limits: %{"primary" => %{"remaining" => 11}}
     }
+  end
+
+  defp visible_runtime_snapshot do
+    %{
+      static_snapshot()
+      | running: [
+          %{
+            issue_id: "issue-visible-queued",
+            identifier: "MT-QUEUED",
+            state: "Planning",
+            phase: "planning",
+            status: "queued",
+            runtime_adapter: "droid",
+            model_id: "custom:CLIProxyAPI-Codex-GPT-5.5-0",
+            workspace_path: "/tmp/symphony/visible-queued-workspace",
+            session_id: nil,
+            run_id: "visible-queued-run-id",
+            turn_count: 0,
+            log_path: "/tmp/symphony/logs/queued.log",
+            codex_app_server_pid: nil,
+            last_codex_message: nil,
+            last_codex_timestamp: nil,
+            last_codex_event: nil,
+            codex_input_tokens: 0,
+            codex_output_tokens: 0,
+            codex_total_tokens: 0,
+            routing: %{
+              assigned_to_worker: true,
+              assignee_id: nil,
+              delegate_id: "agent-1",
+              mode: "delegate",
+              source: "linear_delegate_polling"
+            },
+            started_at: DateTime.utc_now()
+          },
+          %{
+            issue_id: "issue-visible-running",
+            identifier: "MT-RUNNING",
+            state: "In Progress",
+            phase: "implementation",
+            status: "running",
+            runtime_adapter: "droid",
+            model_id: "custom:CLIProxyAPI-Codex-GPT-5.5-0",
+            workspace_path: "/tmp/symphony/visible-running-workspace",
+            session_id: "session-running",
+            run_id: "visible-running-run-id",
+            turn_count: 3,
+            log_path: "/tmp/symphony/logs/running.log",
+            codex_app_server_pid: nil,
+            last_codex_message: "working",
+            last_codex_timestamp: nil,
+            last_codex_event: :notification,
+            codex_input_tokens: 10,
+            codex_output_tokens: 12,
+            codex_total_tokens: 22,
+            routing: %{
+              assigned_to_worker: true,
+              assignee_id: nil,
+              delegate_id: "agent-1",
+              mode: "delegate",
+              source: "linear_delegate_polling"
+            },
+            started_at: DateTime.utc_now()
+          }
+        ],
+        retrying: [
+          %{
+            issue_id: "issue-visible-failed",
+            identifier: "MT-FAILED",
+            attempt: 1,
+            due_in_ms: 1_000,
+            error: "agent exited after Droid failure",
+            phase: "implementation",
+            status: "failed",
+            runtime_adapter: "droid",
+            model_id: "custom:CLIProxyAPI-Codex-GPT-5.5-0",
+            session_id: "session-failed",
+            run_id: "visible-failed-run-id",
+            worker_host: "gp-agent@localhost",
+            workspace_path: "/tmp/symphony/visible-failed-workspace",
+            failure_reason: "droid exec exited 42",
+            timeout_reason: nil,
+            log_path: "/tmp/symphony/logs/failed.log",
+            exit_code: 42,
+            duration_ms: 987,
+            routing: %{
+              assigned_to_worker: true,
+              assignee_id: nil,
+              delegate_id: "agent-1",
+              mode: "delegate",
+              source: "linear_delegate_polling"
+            },
+            droid_command: "droid",
+            droid_argv: [
+              "exec",
+              "--cwd",
+              "/tmp/symphony/visible-failed-workspace",
+              "--output-format",
+              "json",
+              "--model",
+              "custom:CLIProxyAPI-Codex-GPT-5.5-0",
+              "[prompt redacted]"
+            ],
+            execution_identity: nil,
+            branch: "gp-agent/MT-FAILED"
+          },
+          %{
+            issue_id: "issue-visible-timeout",
+            identifier: "MT-TIMEOUT",
+            attempt: 2,
+            due_in_ms: 2_000,
+            error: "Droid stalled during QA",
+            phase: "qa",
+            status: "timed_out",
+            runtime_adapter: "droid",
+            model_id: "custom:CLIProxyAPI-Codex-GPT-5.5-0",
+            session_id: "session-timeout",
+            run_id: "visible-timeout-run-id",
+            worker_host: "gp-agent@localhost",
+            workspace_path: "/tmp/symphony/visible-timeout-workspace",
+            failure_reason: nil,
+            timeout_reason: "stall timeout after 600000ms",
+            log_path: "/tmp/symphony/logs/timeout.log",
+            exit_code: nil,
+            duration_ms: 600_000,
+            routing: %{
+              assigned_to_worker: true,
+              assignee_id: nil,
+              delegate_id: "agent-1",
+              mode: "delegate",
+              source: "linear_delegate_polling"
+            },
+            droid_command: "droid",
+            droid_argv: [
+              "exec",
+              "--cwd",
+              "/tmp/symphony/visible-timeout-workspace",
+              "--output-format",
+              "json",
+              "--model",
+              "custom:CLIProxyAPI-Codex-GPT-5.5-0",
+              "[prompt redacted]"
+            ],
+            execution_identity: nil,
+            branch: "gp-agent/MT-TIMEOUT"
+          }
+        ]
+    }
+  end
+
+  defp api_runtime_rows_by_issue(state_payload) do
+    (state_payload["running"] ++ state_payload["retrying"])
+    |> Map.new(fn entry -> {entry["issue_identifier"], entry} end)
+  end
+
+  defp required_visible_runtime_values(api_entry) do
+    [
+      api_entry["issue_identifier"],
+      api_entry["issue_id"],
+      api_entry["runtime_adapter"],
+      api_entry["phase"],
+      api_entry["status"],
+      api_entry["model_id"],
+      api_entry["run_id"],
+      api_entry["workspace_path"],
+      get_in(api_entry, ["log_reference", "path"]),
+      api_entry["failure_reason"],
+      api_entry["timeout_reason"]
+    ]
+    |> Enum.reject(&(is_nil(&1) or &1 == ""))
+  end
+
+  defp dashboard_row_for_issue!(html, issue_identifier) do
+    {:ok, document} = Floki.parse_document(html)
+
+    document
+    |> Floki.find("tbody tr")
+    |> Enum.find(fn row -> row |> visible_text() |> String.contains?(issue_identifier) end)
+    |> case do
+      nil -> flunk("expected dashboard row for #{issue_identifier}")
+      row -> row
+    end
+  end
+
+  defp visible_text(html_tree) do
+    html_tree
+    |> Floki.text()
+    |> String.replace(~r/\s+/, " ")
+    |> String.trim()
   end
 
   defp wait_for_bound_port do
