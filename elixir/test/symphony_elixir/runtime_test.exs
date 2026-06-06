@@ -4,6 +4,21 @@ defmodule SymphonyElixir.RuntimeTest do
   alias SymphonyElixir.Runtime
   alias SymphonyElixirWeb.Presenter
 
+  defmodule StaticSnapshotOrchestrator do
+    use GenServer
+
+    def start_link(opts), do: GenServer.start_link(__MODULE__, opts, name: Keyword.fetch!(opts, :name))
+    def init(opts), do: {:ok, opts}
+
+    def handle_call(:snapshot, _from, state) do
+      {:reply, Keyword.fetch!(state, :snapshot), state}
+    end
+
+    def handle_call(:request_refresh, _from, state) do
+      {:reply, :unavailable, state}
+    end
+  end
+
   test "runtime config selects codex and droid adapters explicitly" do
     write_workflow_file!(Workflow.workflow_file_path(), runtime_adapter: "codex")
 
@@ -475,6 +490,7 @@ defmodule SymphonyElixir.RuntimeTest do
 
       File.mkdir_p!(workspace)
       System.put_env("PATH", test_root <> ":" <> (previous_path || ""))
+      System.cmd("git", ["-C", workspace, "init", "-b", "gp-agent/MT-DROID-TIMEOUT"], stderr_to_stdout: true)
 
       File.write!(droid_binary, """
       #!/bin/sh
@@ -490,8 +506,8 @@ defmodule SymphonyElixir.RuntimeTest do
         runtime_adapter: "droid",
         workspace_root: workspace_root,
         droid_command: "droid",
-        droid_turn_timeout_ms: 100,
-        droid_stall_timeout_ms: 100
+        droid_turn_timeout_ms: 500,
+        droid_stall_timeout_ms: 500
       )
 
       issue = %Issue{
@@ -502,36 +518,411 @@ defmodule SymphonyElixir.RuntimeTest do
         assigned_to_worker: true
       }
 
-      assert Config.runtime_stall_timeout_ms() == 100
+      assert Config.runtime_stall_timeout_ms() == 500
       assert {:ok, session} = Runtime.start_session(workspace)
       canonical_workspace = session.workspace
 
-      assert {:error, {:droid_timeout, 100}} =
+      assert {:error, {:droid_timeout, 500}} =
                Runtime.run_turn(session, "prompt", issue, on_message: fn update -> send(self(), {:droid_update, update}) end)
 
+      droid_pid = wait_for_pid_file!(droid_pid_file)
       child_pid = wait_for_pid_file!(child_pid_file)
 
       assert_receive {:droid_update,
                       %{
                         event: :turn_timed_out,
-                        reason: {:droid_timeout, 100},
+                        reason: {:droid_timeout, 500},
+                        timeout_reason: "droid timed out after 500ms",
                         duration_ms: duration_ms,
                         log_path: log_path,
                         droid_command: "droid",
                         droid_argv: timeout_argv,
                         workspace_path: ^canonical_workspace,
                         issue_identifier: "MT-DROID-TIMEOUT",
-                        payload: %{timeout_ms: 100}
+                        execution_identity: %{
+                          issue_identifier: "MT-DROID-TIMEOUT",
+                          run_id: timeout_run_id,
+                          pwd: ^canonical_workspace
+                        },
+                        branch: "gp-agent/MT-DROID-TIMEOUT",
+                        payload: %{timeout_ms: 500, timeout_reason: "droid timed out after 500ms"}
                       }},
                      1_000
 
-      assert duration_ms >= 100
+      assert duration_ms >= 500
+      assert String.starts_with?(timeout_run_id, "droid-MT-DROID-TIMEOUT-")
       assert String.ends_with?(log_path, ".log")
       assert ["exec", "--cwd", ^canonical_workspace, "--output-format", "json" | _] = timeout_argv
-      refute_process_alive_eventually(child_pid)
+      refute_process_alive_eventually(droid_pid)
+      refute_process_alive_eventually(child_pid, 80)
     after
       cleanup_pid_file(child_pid_file)
       cleanup_pid_file(droid_pid_file)
+      File.rm_rf(test_root)
+    end
+  end
+
+  test "real droid timeout update preserves diagnostics through retry and presenter payloads" do
+    test_root =
+      Path.join(
+        System.tmp_dir!(),
+        "symphony-elixir-runtime-droid-timeout-retry-#{System.unique_integer([:positive])}"
+      )
+
+    previous_path = System.get_env("PATH")
+    on_exit(fn -> restore_env("PATH", previous_path) end)
+    droid_pid_file = Path.join(test_root, "droid.pid")
+    child_pid_file = Path.join(test_root, "child.pid")
+
+    try do
+      workspace_root = Path.join(test_root, "workspaces")
+      workspace = Path.join(workspace_root, "MT-DROID-RETRY")
+      droid_binary = Path.join(test_root, "droid")
+
+      File.mkdir_p!(workspace)
+      System.put_env("PATH", test_root <> ":" <> (previous_path || ""))
+      System.cmd("git", ["-C", workspace, "init", "-b", "gp-agent/MT-DROID-RETRY"], stderr_to_stdout: true)
+
+      File.write!(droid_binary, """
+      #!/bin/sh
+      printf '%s\\n' "$$" > "#{droid_pid_file}"
+      (trap '' HUP TERM; while true; do sleep 1; done) &
+      printf '%s\\n' "$!" > "#{child_pid_file}"
+      wait
+      """)
+
+      File.chmod!(droid_binary, 0o755)
+
+      write_workflow_file!(Workflow.workflow_file_path(),
+        tracker_kind: "memory",
+        runtime_adapter: "droid",
+        workspace_root: workspace_root,
+        droid_command: "droid",
+        droid_turn_timeout_ms: 100,
+        droid_stall_timeout_ms: 100,
+        max_retry_backoff_ms: 10_000
+      )
+
+      issue = %Issue{
+        id: "issue-runtime-droid-timeout-retry",
+        identifier: "MT-DROID-RETRY",
+        title: "Runtime Droid timeout retry",
+        state: "In Progress",
+        assigned_to_worker: true,
+        delegate_id: "agent-1"
+      }
+
+      agent_pid =
+        spawn(fn ->
+          receive do
+            :stop -> :ok
+          end
+        end)
+
+      on_exit(fn ->
+        if Process.alive?(agent_pid), do: Process.exit(agent_pid, :kill)
+      end)
+
+      ref = make_ref()
+      Application.put_env(:symphony_elixir, :memory_tracker_issues, [issue])
+
+      running_entry = %{
+        pid: agent_pid,
+        ref: ref,
+        identifier: issue.identifier,
+        issue: issue,
+        worker_host: nil,
+        workspace_path: workspace,
+        runtime_adapter: "droid",
+        phase: "implementation",
+        status: "running",
+        session_id: nil,
+        last_codex_message: nil,
+        last_codex_timestamp: nil,
+        last_codex_event: nil,
+        codex_app_server_pid: nil,
+        codex_input_tokens: 0,
+        codex_output_tokens: 0,
+        codex_total_tokens: 0,
+        codex_last_reported_input_tokens: 0,
+        codex_last_reported_output_tokens: 0,
+        codex_last_reported_total_tokens: 0,
+        model_id: nil,
+        log_path: nil,
+        exit_code: nil,
+        duration_ms: nil,
+        droid_command: nil,
+        droid_argv: nil,
+        execution_identity: nil,
+        branch: nil,
+        failure_reason: nil,
+        timeout_reason: nil,
+        turn_count: 0,
+        retry_attempt: 1,
+        started_at: DateTime.utc_now()
+      }
+
+      state =
+        %Orchestrator.State{
+          poll_interval_ms: Config.settings!().polling.interval_ms,
+          max_concurrent_agents: Config.settings!().agent.max_concurrent_agents,
+          config: Config.settings!(),
+          running: %{issue.id => running_entry},
+          claimed: MapSet.new([issue.id]),
+          retry_attempts: %{},
+          completed: MapSet.new(),
+          codex_totals: %{input_tokens: 0, output_tokens: 0, total_tokens: 0, seconds_running: 0},
+          codex_rate_limits: nil
+        }
+
+      assert {:ok, session} = Runtime.start_session(workspace)
+      canonical_workspace = session.workspace
+      {:ok, update_agent} = Agent.start_link(fn -> [] end)
+
+      on_exit(fn ->
+        if Process.alive?(update_agent), do: Agent.stop(update_agent)
+      end)
+
+      assert {:error, {:droid_timeout, 100}} =
+               Runtime.run_turn(session, "prompt", issue,
+                 attempt: 2,
+                 on_message: fn update ->
+                   Agent.update(update_agent, &[update | &1])
+                   send(self(), {:droid_update, update})
+                 end
+               )
+
+      wait_for_pid_file!(child_pid_file)
+
+      assert_receive {:droid_update,
+                      %{
+                        event: :turn_timed_out,
+                        timeout_reason: "droid timed out after 100ms",
+                        execution_identity: %{issue_identifier: "MT-DROID-RETRY"},
+                        branch: "gp-agent/MT-DROID-RETRY"
+                      }},
+                     1_000
+
+      updates = Agent.get(update_agent, &Enum.reverse/1)
+
+      state_after_timeout =
+        Enum.reduce(updates, state, fn update, state_acc ->
+          {:noreply, updated_state} = Orchestrator.handle_info({:codex_worker_update, issue.id, update}, state_acc)
+          updated_state
+        end)
+
+      assert %{
+               timeout_reason: "droid timed out after 100ms",
+               status: "timed_out",
+               execution_identity: %{issue_identifier: "MT-DROID-RETRY"},
+               branch: "gp-agent/MT-DROID-RETRY",
+               ref: ^ref
+             } = state_after_timeout.running[issue.id]
+
+      {:noreply, state} =
+        Orchestrator.handle_info(
+          {:DOWN, ref, :process, agent_pid, {%RuntimeError{message: "Agent run failed: {:droid_timeout, 100}"}, []}},
+          state_after_timeout
+        )
+
+      if is_reference(state.retry_attempts[issue.id].timer_ref) do
+        Process.cancel_timer(state.retry_attempts[issue.id].timer_ref)
+      end
+
+      assert %{
+               attempt: 2,
+               identifier: "MT-DROID-RETRY",
+               status: "timed_out",
+               timeout_reason: "droid timed out after 100ms",
+               failure_reason: nil,
+               workspace_path: retry_workspace_path,
+               runtime_adapter: "droid",
+               model_id: "custom:CLIProxyAPI-Codex-GPT-5.5-0",
+               log_path: log_path,
+               duration_ms: duration_ms,
+               droid_command: "droid",
+               droid_argv: [
+                 "exec",
+                 "--cwd",
+                 ^canonical_workspace,
+                 "--output-format",
+                 "json" | _
+               ],
+               execution_identity: %{
+                 whoami: whoami,
+                 pwd: ^canonical_workspace,
+                 issue_identifier: "MT-DROID-RETRY"
+               },
+               branch: "gp-agent/MT-DROID-RETRY"
+             } = state.retry_attempts[issue.id]
+
+      assert Path.expand(retry_workspace_path) == Path.expand(workspace)
+      assert whoami != ""
+      assert is_integer(duration_ms)
+      assert String.ends_with?(log_path, ".log")
+
+      {:reply, snapshot, _state} = Orchestrator.handle_call(:snapshot, {self(), make_ref()}, state)
+
+      snapshot_server_name = Module.concat(__MODULE__, :RealTimeoutRetrySnapshot)
+
+      {:ok, snapshot_pid} =
+        StaticSnapshotOrchestrator.start_link(name: snapshot_server_name, snapshot: snapshot)
+
+      on_exit(fn ->
+        if Process.alive?(snapshot_pid), do: GenServer.stop(snapshot_pid, :normal)
+      end)
+
+      assert {:ok, issue_payload} = Presenter.issue_payload("MT-DROID-RETRY", snapshot_server_name, 5_000)
+      assert issue_payload.status == "timed_out"
+      assert issue_payload.timeout_reason == "droid timed out after 100ms"
+      assert issue_payload.retry.status == "timed_out"
+      assert issue_payload.retry.execution_identity.issue_identifier == "MT-DROID-RETRY"
+      assert issue_payload.retry.branch == "gp-agent/MT-DROID-RETRY"
+      assert issue_payload.retry.log_reference.path == log_path
+    after
+      cleanup_pid_file(child_pid_file)
+      cleanup_pid_file(droid_pid_file)
+      File.rm_rf(test_root)
+    end
+  end
+
+  test "droid runtime SSH timeout cleanup terminates remote process tree without touching unrelated pids" do
+    test_root =
+      Path.join(
+        System.tmp_dir!(),
+        "symphony-elixir-runtime-droid-ssh-timeout-#{System.unique_integer([:positive])}"
+      )
+
+    previous_path = System.get_env("PATH")
+    previous_ssh_config = System.get_env("SYMPHONY_SSH_CONFIG")
+
+    on_exit(fn ->
+      restore_env("PATH", previous_path)
+      restore_env("SYMPHONY_SSH_CONFIG", previous_ssh_config)
+    end)
+
+    parent_pid_file = Path.join(test_root, "remote-parent.pid")
+    child_pid_file = Path.join(test_root, "remote-child.pid")
+    sentinel_pid_file = Path.join(test_root, "sentinel.pid")
+
+    try do
+      trace_file = Path.join(test_root, "ssh.trace")
+      fake_ssh = Path.join(test_root, "ssh")
+      workspace_root = Path.join(test_root, "remote-workspaces")
+      workspace = Path.join(workspace_root, "DEV-241")
+
+      File.mkdir_p!(test_root)
+      File.mkdir_p!(workspace)
+      System.put_env("PATH", test_root <> ":" <> (previous_path || ""))
+      System.delete_env("SYMPHONY_SSH_CONFIG")
+
+      {sentinel_output, 0} =
+        System.cmd("sh", [
+          "-c",
+          "(trap '' HUP TERM; while true; do sleep 1; done) >/dev/null 2>&1 & printf '%s\\n' \"$!\""
+        ])
+
+      sentinel_pid = String.trim(sentinel_output)
+      File.write!(sentinel_pid_file, sentinel_pid)
+      assert_process_alive_eventually(sentinel_pid)
+
+      File.write!(fake_ssh, """
+      #!/bin/sh
+      printf 'ARGV:%s\\n' "$*" >> "#{trace_file}"
+      last_arg=""
+      for arg do
+        last_arg="$arg"
+      done
+
+      case "$last_arg" in
+        *__SYMPHONY_DROID_REMOTE_CLEANUP__*)
+          eval "$last_arg"
+          exit $?
+          ;;
+      esac
+
+      normalized="$(printf '%s' "$last_arg" | sed "s/'\\"'\\"'/'/g")"
+      pid_file="$(printf '%s' "$normalized" | sed -n "s/.*droid_pid_file='\\\\([^']*\\\\)'.*/\\\\1/p")"
+      session_id="$(printf '%s' "$normalized" | sed -n "s/.*SYMPHONY_RUN_ID='\\\\([^']*\\\\)'.*/\\\\1/p")"
+
+      mkdir -p "$(dirname "$pid_file")"
+      (
+        sh -c 'trap "" HUP TERM
+        (trap "" HUP TERM; while true; do sleep 1; done) &
+        printf "%s\\n" "$!" > "$1"
+        wait' droid-remote-parent "#{child_pid_file}" &
+        parent_pid="$!"
+        printf '%s\\n' "$parent_pid" > "#{parent_pid_file}"
+        printf '%s\\n%s\\n' "$parent_pid" "$session_id" > "$pid_file"
+      ) >/dev/null 2>&1
+
+      printf '%s\\t%s\\t%s\\t%s\\t%s\\t%s\\t%s\\t%s\\t%s\\t%s\\n' '__SYMPHONY_DROID_IDENTITY__' 'gp-agent' '/Users/gp-agent' '#{workspace}' '/Users/gp-agent/.local/bin:/usr/bin' '11' 'DEV-241' "$session_id" '/Users/gp-agent/.local/bin/droid' 'gp-agent'
+      printf '%s\\t%s\\n' '__SYMPHONY_DROID_BRANCH__' 'gp-agent/DEV-241'
+
+      i=0
+      while { [ ! -s "#{parent_pid_file}" ] || [ ! -s "#{child_pid_file}" ]; } && [ "$i" -lt 50 ]; do
+        i=$((i + 1))
+        sleep 0.05
+      done
+
+      while true; do
+        sleep 1
+      done
+      """)
+
+      File.chmod!(fake_ssh, 0o755)
+
+      write_workflow_file!(Workflow.workflow_file_path(),
+        runtime_adapter: "droid",
+        workspace_root: workspace_root,
+        worker_ssh_hosts: ["gp-agent@localhost"],
+        droid_command: "droid",
+        droid_turn_timeout_ms: 500,
+        droid_stall_timeout_ms: 500
+      )
+
+      issue = %Issue{
+        id: "issue-dev-241-timeout",
+        identifier: "DEV-241",
+        title: "Droid SSH timeout",
+        state: "In Progress",
+        assigned_to_worker: true
+      }
+
+      assert {:ok, session} = Runtime.start_session(workspace, worker_host: "gp-agent@localhost")
+
+      assert {:error, {:droid_timeout, 500}} =
+               Runtime.run_turn(session, "prompt", issue, on_message: fn update -> send(self(), {:droid_update, update}) end)
+
+      parent_pid = wait_for_pid_file!(parent_pid_file)
+      child_pid = wait_for_pid_file!(child_pid_file)
+
+      assert_receive {:droid_update,
+                      %{
+                        event: :turn_timed_out,
+                        worker_host: "gp-agent@localhost",
+                        timeout_reason: "droid timed out after 500ms",
+                        execution_identity: %{
+                          whoami: "gp-agent",
+                          process_owner: "gp-agent",
+                          issue_identifier: "DEV-241"
+                        },
+                        branch: "gp-agent/DEV-241"
+                      }},
+                     1_000
+
+      refute_process_alive_eventually(child_pid)
+      refute_process_alive_eventually(parent_pid)
+      assert process_alive?(sentinel_pid)
+
+      trace = File.read!(trace_file)
+      assert trace =~ "gp-agent@localhost bash -lc"
+      assert trace =~ "__SYMPHONY_DROID_REMOTE_CLEANUP__"
+      assert trace =~ ".pid"
+    after
+      cleanup_pid_file(sentinel_pid_file)
+      cleanup_pid_file(child_pid_file)
+      cleanup_pid_file(parent_pid_file)
       File.rm_rf(test_root)
     end
   end
@@ -751,6 +1142,19 @@ defmodule SymphonyElixir.RuntimeTest do
   end
 
   defp refute_process_alive_eventually(pid, 0), do: refute(process_alive?(pid), "expected pid #{pid} to be stopped")
+
+  defp assert_process_alive_eventually(pid, attempts \\ 20)
+
+  defp assert_process_alive_eventually(pid, attempts) when attempts > 0 do
+    if process_alive?(pid) do
+      assert process_alive?(pid)
+    else
+      Process.sleep(25)
+      assert_process_alive_eventually(pid, attempts - 1)
+    end
+  end
+
+  defp assert_process_alive_eventually(pid, 0), do: assert(process_alive?(pid), "expected pid #{pid} to be alive")
 
   defp process_alive?(pid) when is_binary(pid) do
     case System.cmd("kill", ["-0", pid], stderr_to_stdout: true) do

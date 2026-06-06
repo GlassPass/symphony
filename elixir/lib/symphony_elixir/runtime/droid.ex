@@ -69,9 +69,15 @@ defmodule SymphonyElixir.Runtime.Droid do
 
     started_at_ms = System.monotonic_time(:millisecond)
 
+    cleanup_context = %{
+      worker_host: session.worker_host,
+      pid_path: droid_pid_path(log_path),
+      session_id: session_id
+    }
+
     case start_port(session, settings, argv, log_path, issue, session_id) do
       {:ok, port} ->
-        await_completion(port, settings.turn_timeout_ms, "", started_at_ms, metadata, on_message)
+        await_completion(port, settings.turn_timeout_ms, "", started_at_ms, metadata, on_message, cleanup_context)
 
       {:error, reason} ->
         emit_message(on_message, :startup_failed, metadata, %{reason: reason})
@@ -150,13 +156,29 @@ defmodule SymphonyElixir.Runtime.Droid do
     SSH.start_port(worker_host, command, line: @port_line_bytes)
   end
 
-  defp await_completion(port, timeout_ms, output, started_at_ms, metadata, on_message) do
+  defp await_completion(port, timeout_ms, output, started_at_ms, metadata, on_message, cleanup_context) do
     receive do
       {^port, {:data, {:eol, chunk}}} ->
-        await_completion(port, timeout_ms, output <> to_string(chunk) <> "\n", started_at_ms, metadata, on_message)
+        await_completion(
+          port,
+          timeout_ms,
+          output <> to_string(chunk) <> "\n",
+          started_at_ms,
+          metadata,
+          on_message,
+          cleanup_context
+        )
 
       {^port, {:data, {:noeol, chunk}}} ->
-        await_completion(port, timeout_ms, output <> to_string(chunk), started_at_ms, metadata, on_message)
+        await_completion(
+          port,
+          timeout_ms,
+          output <> to_string(chunk),
+          started_at_ms,
+          metadata,
+          on_message,
+          cleanup_context
+        )
 
       {^port, {:exit_status, status}} ->
         duration_ms = System.monotonic_time(:millisecond) - started_at_ms
@@ -164,20 +186,51 @@ defmodule SymphonyElixir.Runtime.Droid do
     after
       timeout_ms ->
         duration_ms = System.monotonic_time(:millisecond) - started_at_ms
-        stop_port(port)
+        timeout_reason = "droid timed out after #{timeout_ms}ms"
+        timeout_metadata = timeout_metadata(output, duration_ms, timeout_reason, metadata)
+
+        stop_port(port, cleanup_context)
 
         reason = {:droid_timeout, timeout_ms}
 
-        emit_message(on_message, :turn_timed_out, metadata, %{
+        emit_timeout_identity_notification(on_message, timeout_metadata)
+
+        emit_message(on_message, :turn_timed_out, timeout_metadata, %{
           reason: reason,
+          timeout_reason: timeout_reason,
           duration_ms: duration_ms,
           raw: output,
-          payload: %{timeout_ms: timeout_ms, duration_ms: duration_ms}
+          payload: %{timeout_ms: timeout_ms, duration_ms: duration_ms, timeout_reason: timeout_reason}
         })
 
         {:error, reason}
     end
   end
+
+  defp timeout_metadata(output, duration_ms, timeout_reason, metadata) do
+    execution_identity = parse_execution_identity(output)
+    branch = parse_branch(output)
+    exit_code = parse_exit_code(output)
+
+    metadata
+    |> Map.put(:duration_ms, duration_ms)
+    |> Map.put(:timeout_reason, timeout_reason)
+    |> maybe_put(:exit_code, exit_code)
+    |> maybe_put(:execution_identity, execution_identity)
+    |> maybe_put(:branch, branch)
+  end
+
+  defp emit_timeout_identity_notification(on_message, %{execution_identity: execution_identity} = metadata)
+       when is_map(execution_identity) do
+    emit_message(on_message, :notification, metadata, %{
+      payload: %{
+        "method" => "droid/execution_identity",
+        "params" => execution_identity
+      }
+    })
+  end
+
+  defp emit_timeout_identity_notification(_on_message, _metadata), do: :ok
 
   defp handle_exit_status(status, output, duration_ms, metadata, on_message) do
     execution_identity = parse_execution_identity(output)
@@ -300,6 +353,33 @@ defmodule SymphonyElixir.Runtime.Droid do
       "cd #{shell_escape(workspace)}",
       "mkdir -p #{shell_escape(Path.dirname(log_path))}",
       "{",
+      "  droid_pid_file=#{shell_escape(droid_pid_path(log_path))}",
+      "  droid_pid=''",
+      "  droid_tree_pids() {",
+      "    root_pid=\"$1\"",
+      "    case \"$root_pid\" in ''|*[!0-9]*) return 0 ;; esac",
+      "    if command -v pgrep >/dev/null 2>&1; then",
+      "      pgrep -P \"$root_pid\" -f . 2>/dev/null | while IFS= read -r child_pid; do",
+      "        droid_tree_pids \"$child_pid\"",
+      "      done",
+      "    fi",
+      "    printf '%s\\n' \"$root_pid\"",
+      "  }",
+      "  cleanup_droid_tree() {",
+      "    if [ -n \"${droid_pid:-}\" ]; then",
+      "      droid_tree_pids \"$droid_pid\" | awk '!seen[$0]++' | while IFS= read -r pid; do",
+      "        kill -TERM \"$pid\" 2>/dev/null || true",
+      "      done",
+      "      sleep 0.05",
+      "      droid_tree_pids \"$droid_pid\" | awk '!seen[$0]++' | while IFS= read -r pid; do",
+      "        if kill -0 \"$pid\" 2>/dev/null; then",
+      "          kill -KILL \"$pid\" 2>/dev/null || true",
+      "        fi",
+      "      done",
+      "    fi",
+      "    rm -f \"$droid_pid_file\"",
+      "  }",
+      "  trap cleanup_droid_tree EXIT HUP INT TERM",
       "  if [ -f .symphony-worker-env ]; then",
       "    set -a",
       "    . ./.symphony-worker-env || exit $?",
@@ -315,8 +395,13 @@ defmodule SymphonyElixir.Runtime.Droid do
       "    echo 'Droid executable not found on PATH' >&2",
       "    exit 127",
       "  fi",
-      "  #{droid_command}",
+      "  #{droid_command} &",
+      "  droid_pid=$!",
+      "  printf '%s\\n%s\\n' \"$droid_pid\" #{shell_escape(session_id)} > \"$droid_pid_file\"",
+      "  wait \"$droid_pid\"",
       "  status=$?",
+      "  droid_pid=''",
+      "  rm -f \"$droid_pid_file\"",
       "  printf '%s\\t%s\\n' #{@exit_marker |> shell_escape()} \"$status\"",
       "  exit \"$status\"",
       "} 2>&1 | tee #{shell_escape(log_path)}",
@@ -559,6 +644,10 @@ defmodule SymphonyElixir.Runtime.Droid do
     Path.join([workspace, ".symphony", "droid", "#{safe_issue}-#{safe_session}.log"])
   end
 
+  defp droid_pid_path(log_path) when is_binary(log_path) do
+    Path.rootname(log_path) <> ".pid"
+  end
+
   defp bash_executable do
     case System.find_executable("bash") do
       nil -> {:error, :bash_not_found}
@@ -566,7 +655,9 @@ defmodule SymphonyElixir.Runtime.Droid do
     end
   end
 
-  defp stop_port(port) when is_port(port) do
+  defp stop_port(port, cleanup_context) when is_port(port) do
+    cleanup_droid_tree(cleanup_context)
+
     pids = port |> port_os_pid() |> process_tree_pids()
     terminate_pids(pids, "TERM")
 
@@ -586,6 +677,100 @@ defmodule SymphonyElixir.Runtime.Droid do
 
     Process.sleep(@termination_grace_ms)
     pids |> Enum.filter(&process_alive?/1) |> terminate_pids("KILL")
+  end
+
+  defp cleanup_droid_tree(%{worker_host: worker_host, pid_path: pid_path, session_id: session_id})
+       when is_binary(worker_host) and is_binary(pid_path) and is_binary(session_id) do
+    case SSH.run(worker_host, remote_cleanup_script(pid_path, session_id), stderr_to_stdout: true) do
+      {:ok, {_output, _status}} -> :ok
+      {:error, _reason} -> :ok
+    end
+  rescue
+    _error -> :ok
+  end
+
+  defp cleanup_droid_tree(%{worker_host: nil, pid_path: pid_path, session_id: session_id})
+       when is_binary(pid_path) and is_binary(session_id) do
+    with {:ok, droid_pid} <- read_droid_pid_file(pid_path, session_id),
+         true <- local_droid_pid_owned?(droid_pid, session_id) do
+      pids = process_tree_pids(droid_pid)
+      terminate_pids(pids, "TERM")
+      Process.sleep(@termination_grace_ms)
+      pids |> Enum.filter(&process_alive?/1) |> terminate_pids("KILL")
+      File.rm(pid_path)
+    end
+
+    :ok
+  rescue
+    _error -> :ok
+  end
+
+  defp cleanup_droid_tree(_cleanup_context), do: :ok
+
+  defp read_droid_pid_file(pid_path, expected_session) do
+    with {:ok, contents} <- File.read(pid_path),
+         [pid_line, session_line | _rest] <- String.split(contents, "\n", trim: true),
+         true <- String.trim(session_line) == expected_session,
+         {pid, ""} <- Integer.parse(String.trim(pid_line)),
+         true <- pid > 0 do
+      {:ok, pid}
+    else
+      _reason -> :error
+    end
+  end
+
+  defp local_droid_pid_owned?(pid, session_id) when is_integer(pid) and is_binary(session_id) do
+    case System.find_executable("ps") do
+      nil ->
+        false
+
+      ps ->
+        case System.cmd(ps, ["-p", Integer.to_string(pid), "-o", "command="], stderr_to_stdout: true) do
+          {command_line, 0} ->
+            String.contains?(command_line, "droid") or String.contains?(command_line, session_id)
+
+          _ ->
+            false
+        end
+    end
+  rescue
+    _error -> false
+  end
+
+  defp remote_cleanup_script(pid_path, session_id) do
+    [
+      "symphony_remote_cleanup_marker='__SYMPHONY_DROID_REMOTE_CLEANUP__'",
+      "pid_file=#{shell_escape(pid_path)}",
+      "expected_session=#{shell_escape(session_id)}",
+      "[ -f \"$pid_file\" ] || exit 0",
+      "droid_pid=\"$(sed -n '1p' \"$pid_file\" | tr -d '[:space:]')\"",
+      "pid_session=\"$(sed -n '2p' \"$pid_file\" | tr -d '[:space:]')\"",
+      "[ \"$pid_session\" = \"$expected_session\" ] || exit 0",
+      "case \"$droid_pid\" in ''|*[!0-9]*) exit 0 ;; esac",
+      "if ! kill -0 \"$droid_pid\" 2>/dev/null; then rm -f \"$pid_file\"; exit 0; fi",
+      "droid_command_line=\"$(ps -p \"$droid_pid\" -o command= 2>/dev/null || true)\"",
+      "case \"$droid_command_line\" in *droid*|*\"$expected_session\"*) ;; *) exit 0 ;; esac",
+      "droid_tree_pids() {",
+      "  root_pid=\"$1\"",
+      "  case \"$root_pid\" in ''|*[!0-9]*) return 0 ;; esac",
+      "  if command -v pgrep >/dev/null 2>&1; then",
+      "    pgrep -P \"$root_pid\" -f . 2>/dev/null | while IFS= read -r child_pid; do",
+      "      droid_tree_pids \"$child_pid\"",
+      "    done",
+      "  fi",
+      "  printf '%s\\n' \"$root_pid\"",
+      "}",
+      "pids=\"$(droid_tree_pids \"$droid_pid\" | awk '!seen[$0]++')\"",
+      "for pid in $pids; do kill -TERM \"$pid\" 2>/dev/null || true; done",
+      "sleep 0.05",
+      "for pid in $pids; do",
+      "  if kill -0 \"$pid\" 2>/dev/null; then",
+      "    kill -KILL \"$pid\" 2>/dev/null || true",
+      "  fi",
+      "done",
+      "rm -f \"$pid_file\""
+    ]
+    |> Enum.join("\n")
   end
 
   defp port_os_pid(port) when is_port(port) do
@@ -609,7 +794,7 @@ defmodule SymphonyElixir.Runtime.Droid do
         []
 
       pgrep ->
-        case System.cmd(pgrep, ["-P", Integer.to_string(pid)], stderr_to_stdout: true) do
+        case System.cmd(pgrep, ["-P", Integer.to_string(pid), "-f", "."], stderr_to_stdout: true) do
           {output, 0} ->
             output
             |> String.split("\n", trim: true)
