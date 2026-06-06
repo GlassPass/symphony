@@ -32,7 +32,7 @@ defmodule SymphonyElixir.WorkflowStore do
     end
   end
 
-  @spec status() :: {:ok, %{workflow: Workflow.loaded_workflow(), reload_error: term() | nil}} | {:error, term()}
+  @spec status() :: {:ok, %{workflow: Workflow.loaded_workflow() | nil, reload_error: term() | nil}} | {:error, term()}
   def status do
     case Process.whereis(__MODULE__) do
       pid when is_pid(pid) ->
@@ -62,13 +62,17 @@ defmodule SymphonyElixir.WorkflowStore do
 
   @impl true
   def init(_opts) do
-    case load_state(Workflow.workflow_file_path()) do
+    path = Workflow.workflow_file_path()
+
+    case load_state(path) do
       {:ok, state} ->
         schedule_poll()
         {:ok, state}
 
       {:error, reason} ->
-        {:stop, reason}
+        log_reload_error(path, reason, false)
+        schedule_poll()
+        {:ok, load_error_state(path, reason)}
     end
   end
 
@@ -76,10 +80,10 @@ defmodule SymphonyElixir.WorkflowStore do
   def handle_call(:current, _from, %State{} = state) do
     case reload_state(state) do
       {:ok, new_state} ->
-        {:reply, {:ok, new_state.workflow}, new_state}
+        {:reply, current_reply(new_state), new_state}
 
       {:error, _reason, new_state} ->
-        {:reply, {:ok, new_state.workflow}, new_state}
+        {:reply, current_reply(new_state), new_state}
     end
   end
 
@@ -97,7 +101,7 @@ defmodule SymphonyElixir.WorkflowStore do
   end
 
   def handle_call(:force_reload, _from, %State{} = state) do
-    case reload_state(state) do
+    case reload_path(Workflow.workflow_file_path(), state) do
       {:ok, new_state} ->
         {:reply, :ok, new_state}
 
@@ -136,10 +140,12 @@ defmodule SymphonyElixir.WorkflowStore do
         {:ok, new_state}
 
       {:error, reason} ->
-        log_reload_error(path, reason)
+        log_reload_error(path, reason, cached_workflow?(state))
         {:error, reason, %{state | reload_error: reason}}
     end
   end
+
+  defp reload_current_path(path, %State{workflow: nil} = state), do: reload_path(path, state)
 
   defp reload_current_path(path, state) do
     case current_stamp(path) do
@@ -150,7 +156,7 @@ defmodule SymphonyElixir.WorkflowStore do
         reload_path(path, state)
 
       {:error, reason} ->
-        log_reload_error(path, reason)
+        log_reload_error(path, reason, cached_workflow?(state))
         {:error, reason, %{state | reload_error: reason}}
     end
   end
@@ -174,7 +180,23 @@ defmodule SymphonyElixir.WorkflowStore do
     end
   end
 
-  defp log_reload_error(path, reason) do
+  defp load_error_state(path, reason) do
+    %State{path: path, stamp: nil, workflow: nil, reload_error: reason}
+  end
+
+  defp current_reply(%State{workflow: nil, reload_error: reason}) do
+    {:error, reason || :missing_valid_workflow_config}
+  end
+
+  defp current_reply(%State{workflow: workflow}), do: {:ok, workflow}
+
+  defp cached_workflow?(%State{workflow: workflow}), do: is_map(workflow)
+
+  defp log_reload_error(path, reason, true) do
     Logger.error("Failed to reload workflow path=#{path} reason=#{inspect(reason)}; keeping last known good configuration")
+  end
+
+  defp log_reload_error(path, reason, false) do
+    Logger.error("Failed to reload workflow path=#{path} reason=#{inspect(reason)}; no valid cached configuration is available")
   end
 end

@@ -45,6 +45,9 @@ defmodule SymphonyElixir.Config do
       {:ok, %{workflow: %{config: config}, reload_error: nil}} when is_map(config) ->
         Schema.parse(config)
 
+      {:ok, %{workflow: nil, reload_error: reason}} ->
+        {:error, reason || :missing_valid_workflow_config}
+
       {:ok, %{reload_error: reason}} ->
         {:error, reason}
 

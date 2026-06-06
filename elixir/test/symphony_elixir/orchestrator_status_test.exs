@@ -1039,77 +1039,155 @@ defmodule SymphonyElixir.OrchestratorStatusTest do
       }
     ])
 
-    for {label, write_invalid_workflow, expected_message} <- startup_invalid_runtime_cases() do
-      trace_file =
-        Path.join(
-          System.tmp_dir!(),
-          "symphony-runtime-no-spawn-#{label}-#{System.unique_integer([:positive])}.trace"
-        )
+    original_path = Workflow.workflow_file_path()
 
-      fake_runtime = write_fake_runtime!(trace_file)
-      write_invalid_workflow.(fake_runtime)
+    try do
+      for {label, write_invalid_workflow, expected_message} <- startup_invalid_runtime_cases() do
+        terminate_workflow_store_child()
 
-      assert {:error, reason} = Config.settings()
-      assert Config.format_config_error(reason) =~ expected_message
-
-      orchestrator_name =
-        Module.concat(__MODULE__, "StartupInvalid#{Macro.camelize(label)}Orchestrator")
-
-      {:ok, pid} = Orchestrator.start_link(name: orchestrator_name)
-
-      try do
-        snapshot = Orchestrator.snapshot(orchestrator_name, 5_000)
-        assert is_map(snapshot)
-        assert snapshot.running == []
-        assert snapshot.retrying == []
-        assert snapshot.polling.routing == nil
-        assert snapshot.runtime.runtime_adapter == nil
-        assert snapshot.runtime.worker_ssh_hosts == []
-        assert snapshot.runtime.configuration_error.type == :configuration_error
-        assert snapshot.runtime.configuration_error.message =~ expected_message
-
-        api_payload = SymphonyElixirWeb.Presenter.state_payload(orchestrator_name, 5_000)
-        refute Map.has_key?(api_payload, :error)
-        assert api_payload.counts.running == 0
-        assert api_payload.counts.retrying == 0
-        assert api_payload.runtime.runtime_adapter == nil
-        assert api_payload.runtime.worker_ssh_hosts == []
-        assert api_payload.runtime.configuration_error.type == :configuration_error
-        assert api_payload.runtime.configuration_error.message =~ expected_message
-
-        # DashboardLive consumes the same presenter payload that backs the API; keep the
-        # configuration error present for both surfaces even before any valid config exists.
-        dashboard_payload = SymphonyElixirWeb.Presenter.state_payload(orchestrator_name, 5_000)
-        assert dashboard_payload.runtime.configuration_error.type == :configuration_error
-        assert dashboard_payload.runtime.configuration_error.message =~ expected_message
-
-        assert %{queued: true, operations: ["poll", "reconcile"]} =
-                 Orchestrator.request_refresh(orchestrator_name)
-
-        send(pid, :run_poll_cycle)
-
-        skipped_snapshot =
-          wait_for_snapshot(
-            pid,
-            fn
-              %{polling: %{last_error: %{type: :configuration_error}}} -> true
-              _ -> false
-            end,
-            500
+        trace_file =
+          Path.join(
+            System.tmp_dir!(),
+            "symphony-runtime-no-spawn-#{label}-#{System.unique_integer([:positive])}.trace"
           )
 
-        assert skipped_snapshot.running == []
-        assert skipped_snapshot.retrying == []
-        assert skipped_snapshot.runtime.configuration_error.message =~ expected_message
-        refute File.exists?(trace_file)
-      after
-        if Process.alive?(pid) do
-          Process.exit(pid, :normal)
-        end
+        fake_runtime = write_fake_runtime!(trace_file)
+        write_invalid_workflow.(fake_runtime)
 
-        File.rm_rf(fake_runtime)
-        File.rm_rf(trace_file)
+        assert {:ok, _pid} = Supervisor.restart_child(SymphonyElixir.Supervisor, WorkflowStore)
+        assert {:error, reason} = Config.settings()
+        assert Config.format_config_error(reason) =~ expected_message
+
+        orchestrator_name =
+          Module.concat(__MODULE__, "StartupInvalid#{Macro.camelize(label)}Orchestrator")
+
+        {:ok, pid} = Orchestrator.start_link(name: orchestrator_name)
+
+        try do
+          snapshot = Orchestrator.snapshot(orchestrator_name, 5_000)
+          assert is_map(snapshot)
+          assert snapshot.running == []
+          assert snapshot.retrying == []
+          assert snapshot.polling.routing == nil
+          assert snapshot.runtime.runtime_adapter == nil
+          assert snapshot.runtime.worker_ssh_hosts == []
+          assert snapshot.runtime.configuration_error.type == :configuration_error
+          assert snapshot.runtime.configuration_error.message =~ expected_message
+
+          api_payload = SymphonyElixirWeb.Presenter.state_payload(orchestrator_name, 5_000)
+          refute Map.has_key?(api_payload, :error)
+          assert api_payload.counts.running == 0
+          assert api_payload.counts.retrying == 0
+          assert api_payload.runtime.runtime_adapter == nil
+          assert api_payload.runtime.worker_ssh_hosts == []
+          assert api_payload.runtime.configuration_error.type == :configuration_error
+          assert api_payload.runtime.configuration_error.message =~ expected_message
+
+          # DashboardLive consumes the same presenter payload that backs the API; keep the
+          # configuration error present for both surfaces even before any valid config exists.
+          dashboard_payload = SymphonyElixirWeb.Presenter.state_payload(orchestrator_name, 5_000)
+          assert dashboard_payload.runtime.configuration_error.type == :configuration_error
+          assert dashboard_payload.runtime.configuration_error.message =~ expected_message
+
+          assert %{queued: true, operations: ["poll", "reconcile"]} =
+                   Orchestrator.request_refresh(orchestrator_name)
+
+          send(pid, :run_poll_cycle)
+
+          skipped_snapshot =
+            wait_for_snapshot(
+              pid,
+              fn
+                %{polling: %{last_error: %{type: :configuration_error}}} -> true
+                _ -> false
+              end,
+              500
+            )
+
+          assert skipped_snapshot.running == []
+          assert skipped_snapshot.retrying == []
+          assert skipped_snapshot.runtime.configuration_error.message =~ expected_message
+          refute File.exists?(trace_file)
+        after
+          if Process.alive?(pid) do
+            Process.exit(pid, :normal)
+          end
+
+          terminate_workflow_store_child()
+          make_workflow_file_writable(Workflow.workflow_file_path())
+          File.rm_rf(fake_runtime)
+          File.rm_rf(trace_file)
+        end
       end
+    after
+      make_workflow_file_writable(Workflow.workflow_file_path())
+      Workflow.set_workflow_file_path(original_path)
+      write_workflow_file!(original_path)
+      restart_workflow_store_child()
+    end
+  end
+
+  test "supervised cold-start configuration errors keep the HTTP API available without dispatch" do
+    Application.put_env(:symphony_elixir, :memory_tracker_issues, [
+      %Issue{
+        id: "issue-supervised-cold-start-config-error",
+        identifier: "MT-SUPERVISED-COLD",
+        title: "Supervised cold-start config error should not dispatch",
+        state: "In Progress",
+        assigned_to_worker: true
+      }
+    ])
+
+    original_path = Workflow.workflow_file_path()
+    missing_path = Path.join(Path.dirname(original_path), "SUPERVISED_MISSING_WORKFLOW.md")
+    orchestrator_name = Module.concat(__MODULE__, :SupervisedColdStartOrchestrator)
+
+    try do
+      stop_default_http_server()
+      terminate_workflow_store_child()
+      make_workflow_file_writable(missing_path)
+      File.rm_rf(missing_path)
+      Workflow.set_workflow_file_path(missing_path)
+
+      assert {:ok, _pid} = Supervisor.restart_child(SymphonyElixir.Supervisor, WorkflowStore)
+      {:ok, orchestrator_pid} = Orchestrator.start_link(name: orchestrator_name)
+
+      start_supervised!({HttpServer, port: 0, orchestrator: orchestrator_name, snapshot_timeout_ms: 50})
+      port = wait_for_bound_port()
+
+      response = Req.get!("http://127.0.0.1:#{port}/api/v1/state")
+      assert response.status == 200
+      assert response.body["counts"] == %{"running" => 0, "retrying" => 0}
+      assert get_in(response.body, ["runtime", "runtime_adapter"]) == nil
+      assert get_in(response.body, ["runtime", "worker_ssh_hosts"]) == []
+      assert get_in(response.body, ["runtime", "configuration_error", "type"]) == "configuration_error"
+      assert get_in(response.body, ["runtime", "configuration_error", "message"]) =~ "Missing WORKFLOW.md"
+
+      assert %{queued: true, operations: ["poll", "reconcile"]} =
+               Orchestrator.request_refresh(orchestrator_name)
+
+      send(orchestrator_pid, :run_poll_cycle)
+
+      skipped_snapshot =
+        wait_for_snapshot(orchestrator_pid, fn
+          %{polling: %{last_error: %{type: :configuration_error}}} -> true
+          _ -> false
+        end)
+
+      assert skipped_snapshot.running == []
+      assert skipped_snapshot.retrying == []
+
+      response = Req.get!("http://127.0.0.1:#{port}/api/v1/state")
+      assert response.status == 200
+      assert response.body["counts"] == %{"running" => 0, "retrying" => 0}
+      assert get_in(response.body, ["runtime", "configuration_error", "message"]) =~ "Missing WORKFLOW.md"
+    after
+      make_workflow_file_writable(missing_path)
+      File.rm_rf(missing_path)
+      terminate_workflow_store_child()
+      Workflow.set_workflow_file_path(original_path)
+      write_workflow_file!(original_path)
+      restart_workflow_store_child()
     end
   end
 
@@ -2019,6 +2097,33 @@ defmodule SymphonyElixir.OrchestratorStatusTest do
 
   defp startup_invalid_runtime_cases do
     [
+      {"missing_workflow",
+       fn _fake_runtime ->
+         File.rm(Workflow.workflow_file_path())
+       end, "Missing WORKFLOW.md"},
+      {"unreadable_workflow",
+       fn _fake_runtime ->
+         File.write!(Workflow.workflow_file_path(), "---\nruntime:\n  adapter: codex\n---\nUnreadable workflow.\n")
+         File.chmod!(Workflow.workflow_file_path(), 0o000)
+       end, "Missing WORKFLOW.md"},
+      {"malformed_workflow",
+       fn _fake_runtime ->
+         write_raw_workflow!("""
+         ---
+         runtime: [
+         ---
+         Malformed workflow.
+         """)
+       end, "Failed to parse WORKFLOW.md"},
+      {"non_map_workflow",
+       fn _fake_runtime ->
+         write_raw_workflow!("""
+         ---
+         - runtime
+         ---
+         Non-map workflow.
+         """)
+       end, "workflow front matter must decode to a map"},
       {"missing_runtime",
        fn _fake_runtime ->
          write_raw_workflow!("""
@@ -2106,6 +2211,54 @@ defmodule SymphonyElixir.OrchestratorStatusTest do
   defp yaml_string(value) when is_binary(value) do
     "\"" <> String.replace(value, "\"", "\\\"") <> "\""
   end
+
+  defp terminate_workflow_store_child do
+    case Process.whereis(WorkflowStore) do
+      pid when is_pid(pid) ->
+        _ = Supervisor.terminate_child(SymphonyElixir.Supervisor, WorkflowStore)
+
+        if Process.alive?(pid) do
+          Process.exit(pid, :normal)
+        end
+
+        :ok
+
+      _ ->
+        :ok
+    end
+  end
+
+  defp restart_workflow_store_child do
+    case Supervisor.restart_child(SymphonyElixir.Supervisor, WorkflowStore) do
+      {:ok, _pid} -> :ok
+      {:ok, _pid, _info} -> :ok
+      {:error, {:already_started, _pid}} -> :ok
+      {:error, :running} -> :ok
+    end
+  end
+
+  defp make_workflow_file_writable(path) when is_binary(path) do
+    if File.exists?(path) do
+      File.chmod(path, 0o600)
+    end
+
+    :ok
+  end
+
+  defp wait_for_bound_port(attempts \\ 20)
+
+  defp wait_for_bound_port(attempts) when attempts > 0 do
+    case HttpServer.bound_port() do
+      port when is_integer(port) ->
+        port
+
+      _ ->
+        Process.sleep(25)
+        wait_for_bound_port(attempts - 1)
+    end
+  end
+
+  defp wait_for_bound_port(0), do: flunk("HTTP server did not bind a port")
 
   defp do_wait_for_snapshot(pid, predicate, deadline_ms) do
     snapshot = GenServer.call(pid, :snapshot)

@@ -127,11 +127,49 @@ defmodule SymphonyElixir.ExtensionsTest do
     assert {:ok, _pid} = Supervisor.restart_child(SymphonyElixir.Supervisor, WorkflowStore)
   end
 
-  test "workflow store init stops on missing workflow file" do
-    missing_path = Path.join(Path.dirname(Workflow.workflow_file_path()), "MISSING_WORKFLOW.md")
-    Workflow.set_workflow_file_path(missing_path)
+  test "workflow store cold-starts with reload_error and no cached workflow for initial load failures" do
+    ensure_workflow_store_running()
+    original_path = Workflow.workflow_file_path()
 
-    assert {:stop, {:missing_workflow_file, ^missing_path, :enoent}} = WorkflowStore.init([])
+    try do
+      terminate_workflow_store_child()
+
+      for {label, prepare_invalid_workflow, expected_message} <- workflow_store_initial_load_error_cases() do
+        path = Path.join(Path.dirname(original_path), "COLD_START_#{label}.md")
+        make_workflow_file_writable(path)
+        File.rm_rf(path)
+        prepare_invalid_workflow.(path)
+        Workflow.set_workflow_file_path(path)
+
+        assert {:ok, _pid} = Supervisor.restart_child(SymphonyElixir.Supervisor, WorkflowStore)
+
+        assert {:error, current_reason} = Workflow.current()
+        assert Config.format_config_error(current_reason) =~ expected_message
+
+        assert {:ok, %{workflow: nil, reload_error: status_reason}} = Workflow.current_status()
+        assert Config.format_config_error(status_reason) =~ expected_message
+
+        assert {:error, settings_reason} = Config.settings()
+        assert Config.format_config_error(settings_reason) =~ expected_message
+
+        make_workflow_file_writable(path)
+        write_workflow_file!(path, tracker_kind: "memory", runtime_adapter: "codex")
+
+        assert :ok = WorkflowStore.force_reload()
+        assert {:ok, %{prompt: "You are an agent for this repository."}} = Workflow.current()
+        assert {:ok, settings} = Config.settings()
+        assert settings.runtime.adapter == "codex"
+
+        terminate_workflow_store_child()
+        make_workflow_file_writable(path)
+        File.rm_rf(path)
+      end
+    after
+      make_workflow_file_writable(Workflow.workflow_file_path())
+      Workflow.set_workflow_file_path(original_path)
+      write_workflow_file!(original_path)
+      restart_workflow_store_child()
+    end
   end
 
   test "workflow store start_link and poll callback cover missing-file error paths" do
@@ -1250,5 +1288,60 @@ defmodule SymphonyElixir.ExtensionsTest do
         {:error, {:already_started, _pid}} -> :ok
       end
     end
+  end
+
+  defp workflow_store_initial_load_error_cases do
+    [
+      {"missing",
+       fn path ->
+         File.rm(path)
+       end, "Missing WORKFLOW.md"},
+      {"unreadable",
+       fn path ->
+         File.write!(path, "---\nruntime:\n  adapter: codex\n---\nUnreadable prompt\n")
+         File.chmod!(path, 0o000)
+       end, "Missing WORKFLOW.md"},
+      {"malformed",
+       fn path ->
+         File.write!(path, "---\nruntime: [\n---\nMalformed prompt\n")
+       end, "Failed to parse WORKFLOW.md"},
+      {"non_map",
+       fn path ->
+         File.write!(path, "---\n- runtime\n---\nNon-map prompt\n")
+       end, "workflow front matter must decode to a map"}
+    ]
+  end
+
+  defp terminate_workflow_store_child do
+    case Process.whereis(WorkflowStore) do
+      pid when is_pid(pid) ->
+        _ = Supervisor.terminate_child(SymphonyElixir.Supervisor, WorkflowStore)
+
+        if Process.alive?(pid) do
+          Process.exit(pid, :normal)
+        end
+
+        :ok
+
+      _ ->
+        :ok
+    end
+  end
+
+  defp restart_workflow_store_child do
+    case Supervisor.restart_child(SymphonyElixir.Supervisor, WorkflowStore) do
+      {:ok, _pid} -> :ok
+      {:ok, _pid, _info} -> :ok
+      {:error, {:already_started, _pid}} -> :ok
+      {:error, :running} -> :ok
+    end
+  end
+
+  defp make_workflow_file_writable(path) when is_binary(path) do
+    if File.exists?(path) do
+      File.chmod(path, 0o600)
+    end
+
+    :ok
   end
 end
