@@ -1028,6 +1028,91 @@ defmodule SymphonyElixir.OrchestratorStatusTest do
     assert malformed_snapshot.runtime.runtime_adapter == "droid"
   end
 
+  test "startup runtime config errors without a last valid config keep snapshots and dashboard payload available" do
+    Application.put_env(:symphony_elixir, :memory_tracker_issues, [
+      %Issue{
+        id: "issue-startup-runtime-config-error",
+        identifier: "MT-STARTUP-CONFIG",
+        title: "Invalid startup runtime config should not dispatch",
+        state: "In Progress",
+        assigned_to_worker: true
+      }
+    ])
+
+    for {label, write_invalid_workflow, expected_message} <- startup_invalid_runtime_cases() do
+      trace_file =
+        Path.join(
+          System.tmp_dir!(),
+          "symphony-runtime-no-spawn-#{label}-#{System.unique_integer([:positive])}.trace"
+        )
+
+      fake_runtime = write_fake_runtime!(trace_file)
+      write_invalid_workflow.(fake_runtime)
+
+      assert {:error, reason} = Config.settings()
+      assert Config.format_config_error(reason) =~ expected_message
+
+      orchestrator_name =
+        Module.concat(__MODULE__, "StartupInvalid#{Macro.camelize(label)}Orchestrator")
+
+      {:ok, pid} = Orchestrator.start_link(name: orchestrator_name)
+
+      try do
+        snapshot = Orchestrator.snapshot(orchestrator_name, 5_000)
+        assert is_map(snapshot)
+        assert snapshot.running == []
+        assert snapshot.retrying == []
+        assert snapshot.polling.routing == nil
+        assert snapshot.runtime.runtime_adapter == nil
+        assert snapshot.runtime.worker_ssh_hosts == []
+        assert snapshot.runtime.configuration_error.type == :configuration_error
+        assert snapshot.runtime.configuration_error.message =~ expected_message
+
+        api_payload = SymphonyElixirWeb.Presenter.state_payload(orchestrator_name, 5_000)
+        refute Map.has_key?(api_payload, :error)
+        assert api_payload.counts.running == 0
+        assert api_payload.counts.retrying == 0
+        assert api_payload.runtime.runtime_adapter == nil
+        assert api_payload.runtime.worker_ssh_hosts == []
+        assert api_payload.runtime.configuration_error.type == :configuration_error
+        assert api_payload.runtime.configuration_error.message =~ expected_message
+
+        # DashboardLive consumes the same presenter payload that backs the API; keep the
+        # configuration error present for both surfaces even before any valid config exists.
+        dashboard_payload = SymphonyElixirWeb.Presenter.state_payload(orchestrator_name, 5_000)
+        assert dashboard_payload.runtime.configuration_error.type == :configuration_error
+        assert dashboard_payload.runtime.configuration_error.message =~ expected_message
+
+        assert %{queued: true, operations: ["poll", "reconcile"]} =
+                 Orchestrator.request_refresh(orchestrator_name)
+
+        send(pid, :run_poll_cycle)
+
+        skipped_snapshot =
+          wait_for_snapshot(
+            pid,
+            fn
+              %{polling: %{last_error: %{type: :configuration_error}}} -> true
+              _ -> false
+            end,
+            500
+          )
+
+        assert skipped_snapshot.running == []
+        assert skipped_snapshot.retrying == []
+        assert skipped_snapshot.runtime.configuration_error.message =~ expected_message
+        refute File.exists?(trace_file)
+      after
+        if Process.alive?(pid) do
+          Process.exit(pid, :normal)
+        end
+
+        File.rm_rf(fake_runtime)
+        File.rm_rf(trace_file)
+      end
+    end
+  end
+
   test "retry processing observes invalid runtime config without spawning a runtime" do
     Application.put_env(:symphony_elixir, :memory_tracker_issues, [
       %Issue{
@@ -1930,6 +2015,96 @@ defmodule SymphonyElixir.OrchestratorStatusTest do
   defp wait_for_snapshot(pid, predicate, timeout_ms \\ 200) when is_function(predicate, 1) do
     deadline_ms = System.monotonic_time(:millisecond) + timeout_ms
     do_wait_for_snapshot(pid, predicate, deadline_ms)
+  end
+
+  defp startup_invalid_runtime_cases do
+    [
+      {"missing_runtime",
+       fn _fake_runtime ->
+         write_raw_workflow!("""
+         ---
+         tracker:
+           kind: memory
+         polling:
+           interval_ms: 60000
+         ---
+         Missing runtime configuration.
+         """)
+       end, "runtime.adapter"},
+      {"malformed_runtime",
+       fn fake_runtime ->
+         write_raw_workflow!("""
+         ---
+         tracker:
+           kind: memory
+         polling:
+           interval_ms: 60000
+         runtime: codex
+         codex:
+           command: #{yaml_string("#{fake_runtime} app-server")}
+         droid:
+           command: #{yaml_string(fake_runtime)}
+           model: "custom:CLIProxyAPI-Codex-GPT-5.5-0"
+         ---
+         Malformed runtime configuration.
+         """)
+       end, "runtime"},
+      {"unsupported_runtime",
+       fn fake_runtime ->
+         write_workflow_file!(Workflow.workflow_file_path(),
+           tracker_kind: "memory",
+           runtime_adapter: "unsupported-runtime",
+           codex_command: "#{fake_runtime} app-server",
+           droid_command: fake_runtime,
+           poll_interval_ms: 60_000
+         )
+       end, "runtime.adapter"},
+      {"invalid_droid_model",
+       fn fake_runtime ->
+         write_workflow_file!(Workflow.workflow_file_path(),
+           tracker_kind: "memory",
+           runtime_adapter: "droid",
+           droid_model: "gpt-5",
+           codex_command: "#{fake_runtime} app-server",
+           droid_command: fake_runtime,
+           poll_interval_ms: 60_000
+         )
+       end, "droid.model"}
+    ]
+  end
+
+  defp write_fake_runtime!(trace_file) do
+    fake_runtime =
+      Path.join(
+        System.tmp_dir!(),
+        "symphony-fake-runtime-#{System.unique_integer([:positive])}"
+      )
+
+    File.write!(fake_runtime, """
+    #!/bin/sh
+    printf 'unexpected runtime spawn: %s\\n' "$*" >> #{yaml_string(trace_file)}
+    exit 42
+    """)
+
+    File.chmod!(fake_runtime, 0o755)
+    fake_runtime
+  end
+
+  defp write_raw_workflow!(contents) when is_binary(contents) do
+    File.write!(Workflow.workflow_file_path(), contents)
+
+    if Process.whereis(WorkflowStore) do
+      case WorkflowStore.force_reload() do
+        :ok -> :ok
+        {:error, _reason} -> :ok
+      end
+    end
+
+    :ok
+  end
+
+  defp yaml_string(value) when is_binary(value) do
+    "\"" <> String.replace(value, "\"", "\\\"") <> "\""
   end
 
   defp do_wait_for_snapshot(pid, predicate, deadline_ms) do

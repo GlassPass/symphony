@@ -256,8 +256,17 @@ defmodule SymphonyElixirWeb.Presenter do
   defp workspace_path(issue_identifier, running, retry) do
     (running && Map.get(running, :workspace_path)) ||
       (retry && Map.get(retry, :workspace_path)) ||
-      Path.join(Config.settings!().workspace.root, issue_identifier)
+      fallback_workspace_path(issue_identifier)
   end
+
+  defp fallback_workspace_path(issue_identifier) when is_binary(issue_identifier) do
+    case Config.settings() do
+      {:ok, settings} -> Path.join(settings.workspace.root, issue_identifier)
+      {:error, _reason} -> nil
+    end
+  end
+
+  defp fallback_workspace_path(_issue_identifier), do: nil
 
   defp workspace_host(running, retry) do
     (running && Map.get(running, :worker_host)) || (retry && Map.get(retry, :worker_host))

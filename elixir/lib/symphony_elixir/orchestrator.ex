@@ -1625,7 +1625,7 @@ defmodule SymphonyElixir.Orchestrator do
       droid_command: config_droid_command(config),
       droid_model: config_droid_model(config),
       droid_auto: config_droid_auto(config),
-      worker_ssh_hosts: config_worker_ssh_hosts(config),
+      worker_ssh_hosts: runtime_identity_worker_ssh_hosts(config),
       configuration_error: configuration_error_payload(state),
       branch: git_metadata(cwd, ["branch", "--show-current"]),
       commit: git_metadata(cwd, ["rev-parse", "HEAD"])
@@ -1694,6 +1694,9 @@ defmodule SymphonyElixir.Orchestrator do
 
   defp config_droid_auto(nil), do: nil
   defp config_droid_auto(config), do: config.droid.auto
+
+  defp runtime_identity_worker_ssh_hosts(nil), do: []
+  defp runtime_identity_worker_ssh_hosts(config), do: config_worker_ssh_hosts(config)
 
   defp config_worker_ssh_hosts(nil), do: Config.settings!().worker.ssh_hosts
   defp config_worker_ssh_hosts(config), do: config.worker.ssh_hosts
