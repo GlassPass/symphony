@@ -5,6 +5,7 @@ defmodule SymphonyElixir.ExtensionsTest do
   import Phoenix.LiveViewTest
 
   alias SymphonyElixir.Linear.Adapter
+  alias SymphonyElixir.RuntimeStateFixtures
   alias SymphonyElixir.Tracker.Memory
 
   @endpoint SymphonyElixirWeb.Endpoint
@@ -866,6 +867,77 @@ defmodule SymphonyElixir.ExtensionsTest do
 
     assert [{"button", copy_button_attrs, _children}] = Floki.find(running_model_run_cell, "button")
     assert {"data-copy", "visible-running-run-id"} in copy_button_attrs
+  end
+
+  test "runtime state fixture exposes deterministic dashboard rows through api and liveview" do
+    orchestrator_name = Module.concat(__MODULE__, :RuntimeRowsFixtureOrchestrator)
+    start_supervised!({RuntimeStateFixtures, name: orchestrator_name, fixture: :runtime_rows})
+    start_test_endpoint(orchestrator: orchestrator_name, snapshot_timeout_ms: 50)
+
+    state_payload = json_response(get(build_conn(), "/api/v1/state"), 200)
+    api_entries_by_issue = api_runtime_rows_by_issue(state_payload)
+
+    assert state_payload["counts"] == %{"running" => 2, "retrying" => 2}
+    assert state_payload["runtime"]["fixture"]["name"] == "runtime_rows"
+    assert state_payload["runtime"]["fixture"]["mutates_linear"] == false
+    assert state_payload["polling"]["routing"]["source"] == "observability_fixture"
+
+    assert %{
+             "VAL-022-QUEUED" => %{"status" => "queued", "phase" => "planning"},
+             "VAL-022-RUNNING" => %{"status" => "running", "phase" => "implementation"},
+             "VAL-022-FAILED" => %{
+               "status" => "failed",
+               "failure_reason" => "droid exec exited 42"
+             },
+             "VAL-022-TIMEOUT" => %{
+               "status" => "timed_out",
+               "timeout_reason" => "stall timeout after 600000ms"
+             }
+           } = api_entries_by_issue
+
+    assert %{"run_id" => "fixture-queued-run-id"} =
+             json_response(get(build_conn(), "/api/v1/VAL-022-QUEUED"), 200)
+
+    assert %{"queued" => false, "operations" => ["fixture:runtime_rows"]} =
+             json_response(post(build_conn(), "/api/v1/refresh", %{}), 202)
+
+    {:ok, _view, html} = live(build_conn(), "/")
+
+    for issue_identifier <- [
+          "VAL-022-QUEUED",
+          "VAL-022-RUNNING",
+          "VAL-022-FAILED",
+          "VAL-022-TIMEOUT"
+        ] do
+      api_entry = Map.fetch!(api_entries_by_issue, issue_identifier)
+      row_text = html |> dashboard_row_for_issue!(issue_identifier) |> visible_text()
+
+      for value <- required_visible_runtime_values(api_entry) do
+        assert row_text =~ value
+      end
+    end
+  end
+
+  test "runtime state fixture env activation is explicit and fails closed for typos" do
+    previous_fixture = System.get_env("SYMPHONY_OBSERVABILITY_FIXTURE")
+
+    on_exit(fn ->
+      restore_env("SYMPHONY_OBSERVABILITY_FIXTURE", previous_fixture)
+    end)
+
+    System.delete_env("SYMPHONY_OBSERVABILITY_FIXTURE")
+    assert RuntimeStateFixtures.enabled_fixture() == :disabled
+
+    System.put_env("SYMPHONY_OBSERVABILITY_FIXTURE", "runtime_rows")
+    assert RuntimeStateFixtures.enabled_fixture() == {:ok, :runtime_rows}
+
+    System.put_env("SYMPHONY_OBSERVABILITY_FIXTURE", "dashboard_runtime_rows")
+    assert RuntimeStateFixtures.enabled_fixture() == {:ok, :runtime_rows}
+
+    System.put_env("SYMPHONY_OBSERVABILITY_FIXTURE", "unexpected")
+
+    assert RuntimeStateFixtures.enabled_fixture() ==
+             {:error, {:unsupported_observability_fixture, "unexpected"}}
   end
 
   test "dashboard liveview renders an unavailable state without crashing" do

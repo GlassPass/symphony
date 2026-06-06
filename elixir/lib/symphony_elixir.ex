@@ -27,7 +27,7 @@ defmodule SymphonyElixir.Application do
       {Phoenix.PubSub, name: SymphonyElixir.PubSub},
       {Task.Supervisor, name: SymphonyElixir.TaskSupervisor},
       SymphonyElixir.WorkflowStore,
-      SymphonyElixir.Orchestrator,
+      orchestrator_child(),
       SymphonyElixir.HttpServer,
       SymphonyElixir.StatusDashboard
     ]
@@ -43,5 +43,18 @@ defmodule SymphonyElixir.Application do
   def stop(_state) do
     SymphonyElixir.StatusDashboard.render_offline_status()
     :ok
+  end
+
+  defp orchestrator_child do
+    case SymphonyElixir.RuntimeStateFixtures.enabled_fixture() do
+      :disabled ->
+        SymphonyElixir.Orchestrator
+
+      {:ok, fixture} ->
+        {SymphonyElixir.RuntimeStateFixtures, name: SymphonyElixir.Orchestrator, fixture: fixture}
+
+      {:error, reason} ->
+        {SymphonyElixir.RuntimeStateFixtures, name: SymphonyElixir.Orchestrator, fixture: {:error, reason}}
+    end
   end
 end
