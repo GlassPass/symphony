@@ -918,6 +918,105 @@ defmodule SymphonyElixir.ExtensionsTest do
     end
   end
 
+  test "delegate revocation fixture exposes stopped and inert rows without Linear mutation" do
+    orchestrator_name = Module.concat(__MODULE__, :DelegateRevocationFixtureOrchestrator)
+    start_supervised!({RuntimeStateFixtures, name: orchestrator_name, fixture: :delegate_revocation})
+    start_test_endpoint(orchestrator: orchestrator_name, snapshot_timeout_ms: 50)
+
+    state_payload = json_response(get(build_conn(), "/api/v1/state"), 200)
+    api_entries_by_issue = api_runtime_rows_by_issue(state_payload)
+
+    assert state_payload["counts"] == %{"running" => 2, "retrying" => 0}
+    assert state_payload["runtime"]["fixture"]["name"] == "delegate_revocation"
+    assert state_payload["runtime"]["fixture"]["assertion"] == "VAL-SYMPHONY-024"
+    assert state_payload["runtime"]["fixture"]["mutates_linear"] == false
+    assert state_payload["runtime"]["fixture"]["protected_shared_issues"] == ["DEV-241", "DEV-300"]
+    assert state_payload["polling"]["routing"]["source"] == "delegate_revocation_fixture"
+    assert state_payload["polling"]["routing"]["mode"] == "delegate"
+    assert state_payload["polling"]["routing"]["mutates_linear"] == false
+
+    assert %{
+             "VAL-024-QUEUED" => %{
+               "status" => "routing_blocked",
+               "phase" => "planning",
+               "routing" => %{
+                 "assigned_to_worker" => false,
+                 "delegate_id" => nil,
+                 "previous_delegate_id" => "fixture-gp-agent",
+                 "revocation" => %{
+                   "kind" => "removed",
+                   "stopped_before_mutation" => true,
+                   "mutation_surfaces" => %{
+                     "linear_status" => false,
+                     "workpad" => false,
+                     "branch" => false,
+                     "workspace" => false,
+                     "pr" => false,
+                     "evidence" => false
+                   }
+                 }
+               }
+             },
+             "VAL-024-RUNNING" => %{
+               "status" => "stopped",
+               "phase" => "implementation",
+               "failure_reason" => "routing-blocked: delegate mismatch expected fixture-gp-agent but found fixture-other-agent",
+               "routing" => %{
+                 "assigned_to_worker" => false,
+                 "delegate_id" => "fixture-other-agent",
+                 "previous_delegate_id" => "fixture-gp-agent",
+                 "revocation" => %{
+                   "kind" => "retargeted",
+                   "stopped_before_mutation" => true
+                 }
+               }
+             }
+           } = api_entries_by_issue
+
+    assert %{
+             "status" => "stopped",
+             "run_id" => "fixture-delegate-revocation-running-run-id",
+             "running" => %{
+               "routing" => %{
+                 "assigned_to_worker" => false,
+                 "delegate_id" => "fixture-other-agent",
+                 "revocation" => %{
+                   "mutation_surfaces" => %{
+                     "linear_status" => false,
+                     "branch" => false,
+                     "workspace" => false,
+                     "pr" => false,
+                     "evidence" => false
+                   }
+                 }
+               }
+             }
+           } =
+             json_response(get(build_conn(), "/api/v1/VAL-024-RUNNING"), 200)
+
+    assert %{
+             "queued" => false,
+             "operations" => ["fixture:delegate_revocation"],
+             "fixture" => %{
+               "name" => "delegate_revocation",
+               "assertion" => "VAL-SYMPHONY-024",
+               "mutates_linear" => false,
+               "protected_shared_issues" => ["DEV-241", "DEV-300"]
+             }
+           } = json_response(post(build_conn(), "/api/v1/refresh", %{}), 202)
+
+    {:ok, _view, html} = live(build_conn(), "/")
+
+    for issue_identifier <- ["VAL-024-QUEUED", "VAL-024-RUNNING"] do
+      api_entry = Map.fetch!(api_entries_by_issue, issue_identifier)
+      row_text = html |> dashboard_row_for_issue!(issue_identifier) |> visible_text()
+
+      for value <- required_visible_runtime_values(api_entry) do
+        assert row_text =~ value
+      end
+    end
+  end
+
   test "runtime state fixture env activation is explicit and fails closed for typos" do
     previous_fixture = System.get_env("SYMPHONY_OBSERVABILITY_FIXTURE")
 
@@ -933,6 +1032,15 @@ defmodule SymphonyElixir.ExtensionsTest do
 
     System.put_env("SYMPHONY_OBSERVABILITY_FIXTURE", "dashboard_runtime_rows")
     assert RuntimeStateFixtures.enabled_fixture() == {:ok, :runtime_rows}
+
+    System.put_env("SYMPHONY_OBSERVABILITY_FIXTURE", "delegate_revocation")
+    assert RuntimeStateFixtures.enabled_fixture() == {:ok, :delegate_revocation}
+
+    System.put_env("SYMPHONY_OBSERVABILITY_FIXTURE", "delegate_revocation_rows")
+    assert RuntimeStateFixtures.enabled_fixture() == {:ok, :delegate_revocation}
+
+    System.put_env("SYMPHONY_OBSERVABILITY_FIXTURE", "safe_delegate_revocation")
+    assert RuntimeStateFixtures.enabled_fixture() == {:ok, :delegate_revocation}
 
     System.put_env("SYMPHONY_OBSERVABILITY_FIXTURE", "unexpected")
 
