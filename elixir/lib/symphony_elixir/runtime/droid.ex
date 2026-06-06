@@ -341,7 +341,6 @@ defmodule SymphonyElixir.Runtime.Droid do
     |> maybe_append_flag(settings.mission, "--mission")
     |> maybe_append_model(settings.mission, "--worker-model", settings.worker_model)
     |> maybe_append_model(settings.mission, "--validator-model", settings.validator_model)
-    |> maybe_append_model(settings.mission, "--spec-model", settings.spec_model)
     |> Kernel.++(["--tag", "symphony"])
     |> Kernel.++(["--tag", "issue:#{issue_identifier}"])
     |> Kernel.++(["--log-group-id", "symphony-#{session_id}"])

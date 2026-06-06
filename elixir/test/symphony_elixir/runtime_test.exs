@@ -290,6 +290,93 @@ defmodule SymphonyElixir.RuntimeTest do
     end
   end
 
+  test "droid mission argv preserves supported CLIProxyAPI models without forbidden spec flags" do
+    test_root =
+      Path.join(
+        System.tmp_dir!(),
+        "symphony-elixir-runtime-droid-mission-#{System.unique_integer([:positive])}"
+      )
+
+    try do
+      workspace_root = Path.join(test_root, "workspaces")
+      workspace = Path.join(workspace_root, "MT-DROID-MISSION")
+      droid_binary = Path.join(test_root, "droid")
+      droid_trace_file = Path.join(test_root, "droid-mission.trace")
+      cli_proxy_model = "custom:CLIProxyAPI-Codex-GPT-5.5-0"
+
+      File.mkdir_p!(workspace)
+
+      File.write!(droid_binary, """
+      #!/bin/sh
+      case " $* " in
+        *" --mission "*)
+          case " $* " in
+            *" --spec-model "*|*" --use-spec "*)
+              printf 'Invalid flags: --mission cannot be used with --use-spec or --spec-model.\\n' >&2
+              exit 1
+              ;;
+          esac
+          ;;
+      esac
+      printf 'ARGV:%s\\n' "$*" >> "#{droid_trace_file}"
+      printf '%s\\n' '{"session_id":"droid-mission-session","model_id":"#{cli_proxy_model}","status":"completed","summary":"Droid mission completed","result":{"ok":true}}'
+      """)
+
+      File.chmod!(droid_binary, 0o755)
+
+      write_workflow_file!(Workflow.workflow_file_path(),
+        runtime_adapter: "droid",
+        workspace_root: workspace_root,
+        droid_command: droid_binary,
+        droid_mission: true,
+        droid_worker_model: cli_proxy_model,
+        droid_validator_model: cli_proxy_model,
+        droid_spec_model: cli_proxy_model
+      )
+
+      issue = %Issue{
+        id: "issue-runtime-droid-mission",
+        identifier: "MT-DROID-MISSION",
+        title: "Runtime Droid mission",
+        description: "Use Droid mission adapter",
+        state: "Planning",
+        assigned_to_worker: true
+      }
+
+      assert {:ok, session} = Runtime.start_session(workspace)
+
+      assert {:ok, _result} =
+               Runtime.run_turn(session, "plan with default workflow config", issue, on_message: fn update -> send(self(), {:droid_update, update}) end)
+
+      assert_receive {:droid_update,
+                      %{
+                        event: :session_started,
+                        runtime_adapter: "droid",
+                        model_id: ^cli_proxy_model,
+                        droid_argv: argv
+                      }},
+                     1_000
+
+      argv_pairs = Enum.chunk_every(argv, 2, 1, :discard)
+
+      assert "--mission" in argv
+      assert ["--model", cli_proxy_model] in argv_pairs
+      assert ["--worker-model", cli_proxy_model] in argv_pairs
+      assert ["--validator-model", cli_proxy_model] in argv_pairs
+      refute "--spec-model" in argv
+      refute "--use-spec" in argv
+
+      trace = File.read!(droid_trace_file)
+      assert trace =~ "--mission"
+      assert trace =~ "--worker-model #{cli_proxy_model}"
+      assert trace =~ "--validator-model #{cli_proxy_model}"
+      refute trace =~ "--spec-model"
+      refute trace =~ "--use-spec"
+    after
+      File.rm_rf(test_root)
+    end
+  end
+
   test "droid runtime fails closed for non CLIProxyAPI model config" do
     write_workflow_file!(Workflow.workflow_file_path(),
       runtime_adapter: "droid",
