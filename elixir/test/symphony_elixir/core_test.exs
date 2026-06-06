@@ -17,6 +17,7 @@ defmodule SymphonyElixir.CoreTest do
     assert config.tracker.terminal_states == ["Closed", "Cancelled", "Canceled", "Duplicate", "Done"]
     assert config.tracker.assignee == nil
     assert config.tracker.routing == "assignee"
+    assert config.tracker.include_issue_identifiers == []
     assert config.tracker.team_key == nil
     assert config.agent.max_turns == 20
 
@@ -42,6 +43,13 @@ defmodule SymphonyElixir.CoreTest do
     write_workflow_file!(Workflow.workflow_file_path(), tracker_routing: "invalid")
     assert {:error, {:invalid_workflow_config, message}} = Config.validate!()
     assert message =~ "tracker.routing"
+
+    write_workflow_file!(Workflow.workflow_file_path(),
+      tracker_include_issue_identifiers: [" dev-241 ", "DEV-300", "", "dev-241"]
+    )
+
+    assert Config.settings!().tracker.include_issue_identifiers == ["DEV-241", "DEV-300"]
+    assert :ok = Config.validate!()
 
     write_workflow_file!(Workflow.workflow_file_path(), tracker_active_states: "Todo,  Review,")
     assert {:error, {:invalid_workflow_config, message}} = Config.validate!()
@@ -119,6 +127,29 @@ defmodule SymphonyElixir.CoreTest do
     assert String.trim(prompt) != ""
     assert is_binary(Config.workflow_prompt())
     assert Config.workflow_prompt() == prompt
+  end
+
+  test "orchestrator polling snapshot surfaces validation issue identifier constraint" do
+    write_workflow_file!(Workflow.workflow_file_path(),
+      tracker_kind: "memory",
+      tracker_include_issue_identifiers: ["dev-241", "DEV-300"]
+    )
+
+    state = %Orchestrator.State{
+      poll_interval_ms: 30_000,
+      next_poll_due_at_ms: nil,
+      poll_check_in_progress: false,
+      config: Config.settings!(),
+      codex_totals: %{input_tokens: 0, output_tokens: 0, total_tokens: 0, seconds_running: 0},
+      retry_attempts: %{},
+      running: %{}
+    }
+
+    assert {:reply, snapshot, _state} =
+             Orchestrator.handle_call(:snapshot, {self(), make_ref()}, state)
+
+    assert snapshot.polling.routing.include_issue_identifiers == ["DEV-241", "DEV-300"]
+    assert snapshot.polling.routing.constrained == true
   end
 
   test "linear api token resolves from LINEAR_API_KEY env var" do

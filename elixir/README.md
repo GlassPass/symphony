@@ -94,6 +94,9 @@ tracker:
   project_slug: "..."
   # Optional. Defaults to assignee. Use delegate for native Linear app-user agents.
   routing: assignee
+  # Optional validation-only constraint. Omit or leave empty in production to poll all matching
+  # delegated/assigned active issues.
+  include_issue_identifiers: ["DEV-241", "DEV-300"]
 workspace:
   root: ~/code/workspaces
 hooks:
@@ -135,6 +138,12 @@ Notes:
 - `tracker.routing` defaults to `assignee`. Set it to `delegate` when using a native Linear agent
   installed as an OAuth app with `actor=app`, because Linear delegates issues to app users instead
   of setting them as the human assignee.
+- `tracker.include_issue_identifiers` is an optional exact issue-key constraint for validation
+  workflows. When present, candidate polling, terminal cleanup, and running-state refreshes only
+  return those identifiers after normal tracker/routing filters run. Leave it omitted or `[]` for
+  default production polling. To verify a constrained validation run, check
+  `/api/v1/state` for `polling.routing.include_issue_identifiers` and confirm unrelated active
+  identifiers are absent before allowing the workflow to mutate Linear/workspaces.
 - For path values, `~` is expanded to the home directory.
 - For env-backed path values, use `$VAR`. `workspace.root` resolves `$VAR` before path handling,
   while `codex.command` stays a shell command string and any `$VAR` expansion there happens in the

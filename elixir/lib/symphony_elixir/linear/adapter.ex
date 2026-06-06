@@ -6,6 +6,7 @@ defmodule SymphonyElixir.Linear.Adapter do
   @behaviour SymphonyElixir.Tracker
 
   alias SymphonyElixir.Linear.Client
+  alias SymphonyElixir.Tracker.IssueFilter
 
   @create_comment_mutation """
   mutation SymphonyCreateComment($issueId: String!, $body: String!) {
@@ -38,13 +39,25 @@ defmodule SymphonyElixir.Linear.Adapter do
   """
 
   @spec fetch_candidate_issues() :: {:ok, [term()]} | {:error, term()}
-  def fetch_candidate_issues, do: client_module().fetch_candidate_issues()
+  def fetch_candidate_issues do
+    with {:ok, issues} <- client_module().fetch_candidate_issues() do
+      {:ok, IssueFilter.filter_by_config(issues)}
+    end
+  end
 
   @spec fetch_issues_by_states([String.t()]) :: {:ok, [term()]} | {:error, term()}
-  def fetch_issues_by_states(states), do: client_module().fetch_issues_by_states(states)
+  def fetch_issues_by_states(states) do
+    with {:ok, issues} <- client_module().fetch_issues_by_states(states) do
+      {:ok, IssueFilter.filter_by_config(issues)}
+    end
+  end
 
   @spec fetch_issue_states_by_ids([String.t()]) :: {:ok, [term()]} | {:error, term()}
-  def fetch_issue_states_by_ids(issue_ids), do: client_module().fetch_issue_states_by_ids(issue_ids)
+  def fetch_issue_states_by_ids(issue_ids) do
+    with {:ok, issues} <- client_module().fetch_issue_states_by_ids(issue_ids) do
+      {:ok, IssueFilter.filter_by_config(issues)}
+    end
+  end
 
   @spec create_comment(String.t(), String.t()) :: :ok | {:error, term()}
   def create_comment(issue_id, body) when is_binary(issue_id) and is_binary(body) do

@@ -52,6 +52,7 @@ defmodule SymphonyElixir.Config.Schema do
       field(:team_key, :string)
       field(:assignee, :string)
       field(:routing, :string, default: "assignee")
+      field(:include_issue_identifiers, {:array, :string}, default: [])
       field(:active_states, {:array, :string}, default: ["Todo", "In Progress"])
       field(:terminal_states, {:array, :string}, default: ["Closed", "Cancelled", "Canceled", "Duplicate", "Done"])
     end
@@ -61,11 +62,46 @@ defmodule SymphonyElixir.Config.Schema do
       schema
       |> cast(
         attrs,
-        [:kind, :endpoint, :api_key, :project_slug, :team_key, :assignee, :routing, :active_states, :terminal_states],
+        [
+          :kind,
+          :endpoint,
+          :api_key,
+          :project_slug,
+          :team_key,
+          :assignee,
+          :routing,
+          :include_issue_identifiers,
+          :active_states,
+          :terminal_states
+        ],
         empty_values: []
       )
+      |> update_change(:include_issue_identifiers, &normalize_issue_identifiers/1)
       |> validate_inclusion(:routing, ["assignee", "delegate"])
     end
+
+    defp normalize_issue_identifiers(nil), do: []
+
+    defp normalize_issue_identifiers(identifiers) when is_list(identifiers) do
+      identifiers
+      |> Enum.map(&normalize_issue_identifier/1)
+      |> Enum.reject(&is_nil/1)
+      |> Enum.uniq()
+    end
+
+    defp normalize_issue_identifiers(identifiers), do: identifiers
+
+    defp normalize_issue_identifier(identifier) when is_binary(identifier) do
+      identifier
+      |> String.trim()
+      |> String.upcase()
+      |> case do
+        "" -> nil
+        normalized -> normalized
+      end
+    end
+
+    defp normalize_issue_identifier(_identifier), do: nil
   end
 
   defmodule Polling do

@@ -366,6 +366,13 @@ Fields:
   - Default: `assignee`.
   - Supported values: `assignee`, `delegate`.
   - Use `delegate` for native Linear app-user agents installed with OAuth `actor=app`.
+- `include_issue_identifiers` (list of strings)
+  - Default: empty list.
+  - When non-empty, tracker reads MUST only return issues whose human identifier matches one of the
+    configured values after normal tracker scope, state, and routing filters run.
+  - Values are normalized case-insensitively for comparison.
+  - This is intended for validation workflows that target a constrained set of shared test issues.
+    Production workflows SHOULD omit it or set it to an empty list.
 - `active_states` (list of strings)
   - Default: `Todo`, `In Progress`
 - `terminal_states` (list of strings)
@@ -584,6 +591,8 @@ not require recognizing or validating extension fields unless that extension is 
 - `tracker.project_slug`: string, REQUIRED when `tracker.kind=linear` unless `tracker.team_key` is set
 - `tracker.team_key`: string, REQUIRED when `tracker.kind=linear` unless `tracker.project_slug` is set
 - `tracker.routing`: string, default `assignee`, supported values `assignee` and `delegate`
+- `tracker.include_issue_identifiers`: list of strings, default `[]`; when non-empty, only matching
+  issue identifiers are returned by tracker reads after normal scope/state/routing filters
 - `tracker.active_states`: list of strings, default `["Todo", "In Progress"]`
 - `tracker.terminal_states`: list of strings, default `["Closed", "Cancelled", "Canceled", "Duplicate", "Done"]`
 - `polling.interval_ms`: integer, default `30000`
@@ -729,6 +738,7 @@ first.
 An issue is dispatch-eligible only if all are true:
 
 - It has `id`, `identifier`, `title`, and `state`.
+- If `tracker.include_issue_identifiers` is configured, its `identifier` is in that constrained set.
 - Its state is in `active_states` and not in `terminal_states`.
 - It is not already in `running`.
 - It is not already in `claimed`.

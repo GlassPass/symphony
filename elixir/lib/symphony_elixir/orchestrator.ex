@@ -10,6 +10,7 @@ defmodule SymphonyElixir.Orchestrator do
   alias SymphonyElixir.{AgentRunner, Config, Runtime, StatusDashboard, Tracker, Workflow, Workspace}
   alias SymphonyElixir.Config.Schema
   alias SymphonyElixir.Linear.Issue
+  alias SymphonyElixir.Tracker.IssueFilter
 
   @continuation_retry_delay_ms 1_000
   @failure_retry_base_ms 10_000
@@ -1548,6 +1549,17 @@ defmodule SymphonyElixir.Orchestrator do
         active_states: config.tracker.active_states,
         terminal_states: config.tracker.terminal_states
       }
+      |> maybe_put_issue_identifier_constraint(config.tracker.include_issue_identifiers)
+    end
+  end
+
+  defp maybe_put_issue_identifier_constraint(routing, include_issue_identifiers) do
+    if IssueFilter.constrained?(include_issue_identifiers) do
+      routing
+      |> Map.put(:constrained, true)
+      |> Map.put(:include_issue_identifiers, include_issue_identifiers)
+    else
+      routing
     end
   end
 

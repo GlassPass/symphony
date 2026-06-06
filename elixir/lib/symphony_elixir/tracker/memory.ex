@@ -6,10 +6,11 @@ defmodule SymphonyElixir.Tracker.Memory do
   @behaviour SymphonyElixir.Tracker
 
   alias SymphonyElixir.Linear.Issue
+  alias SymphonyElixir.Tracker.IssueFilter
 
   @spec fetch_candidate_issues() :: {:ok, [Issue.t()]} | {:error, term()}
   def fetch_candidate_issues do
-    {:ok, issue_entries()}
+    {:ok, IssueFilter.filter_by_config(issue_entries())}
   end
 
   @spec fetch_issues_by_states([String.t()]) :: {:ok, [Issue.t()]} | {:error, term()}
@@ -19,20 +20,28 @@ defmodule SymphonyElixir.Tracker.Memory do
       |> Enum.map(&normalize_state/1)
       |> MapSet.new()
 
-    {:ok,
-     Enum.filter(issue_entries(), fn %Issue{state: state} ->
-       MapSet.member?(normalized_states, normalize_state(state))
-     end)}
+    issues =
+      issue_entries()
+      |> Enum.filter(fn %Issue{state: state} ->
+        MapSet.member?(normalized_states, normalize_state(state))
+      end)
+      |> IssueFilter.filter_by_config()
+
+    {:ok, issues}
   end
 
   @spec fetch_issue_states_by_ids([String.t()]) :: {:ok, [Issue.t()]} | {:error, term()}
   def fetch_issue_states_by_ids(issue_ids) do
     wanted_ids = MapSet.new(issue_ids)
 
-    {:ok,
-     Enum.filter(issue_entries(), fn %Issue{id: id} ->
-       MapSet.member?(wanted_ids, id)
-     end)}
+    issues =
+      issue_entries()
+      |> Enum.filter(fn %Issue{id: id} ->
+        MapSet.member?(wanted_ids, id)
+      end)
+      |> IssueFilter.filter_by_config()
+
+    {:ok, issues}
   end
 
   @spec create_comment(String.t(), String.t()) :: :ok | {:error, term()}

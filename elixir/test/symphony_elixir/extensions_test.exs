@@ -5,6 +5,7 @@ defmodule SymphonyElixir.ExtensionsTest do
   import Phoenix.LiveViewTest
 
   alias SymphonyElixir.Linear.Adapter
+  alias SymphonyElixir.Linear.Issue
   alias SymphonyElixir.RuntimeStateFixtures
   alias SymphonyElixir.Tracker.Memory
 
@@ -13,17 +14,17 @@ defmodule SymphonyElixir.ExtensionsTest do
   defmodule FakeLinearClient do
     def fetch_candidate_issues do
       send(self(), :fetch_candidate_issues_called)
-      {:ok, [:candidate]}
+      {:ok, Process.get({__MODULE__, :candidate_issues}, [:candidate])}
     end
 
     def fetch_issues_by_states(states) do
       send(self(), {:fetch_issues_by_states_called, states})
-      {:ok, states}
+      {:ok, Process.get({__MODULE__, :issues_by_states}, states)}
     end
 
     def fetch_issue_states_by_ids(issue_ids) do
       send(self(), {:fetch_issue_states_by_ids_called, issue_ids})
-      {:ok, issue_ids}
+      {:ok, Process.get({__MODULE__, :issue_states_by_ids}, issue_ids)}
     end
 
     def graphql(query, variables) do
@@ -244,6 +245,46 @@ defmodule SymphonyElixir.ExtensionsTest do
     assert SymphonyElixir.Tracker.adapter() == Adapter
   end
 
+  test "memory tracker defaults to all issues and constrains explicit validation identifiers" do
+    issues = [
+      %Issue{id: "issue-dev-241", identifier: "DEV-241", state: "Planning"},
+      %Issue{id: "issue-dev-285", identifier: "DEV-285", state: "In Progress"},
+      %Issue{id: "issue-dev-300", identifier: "DEV-300", state: "Ready For Work"},
+      %Issue{id: "issue-dev-287", identifier: "DEV-287", state: "Rework"}
+    ]
+
+    Application.put_env(:symphony_elixir, :memory_tracker_issues, issues)
+
+    write_workflow_file!(Workflow.workflow_file_path(), tracker_kind: "memory")
+
+    assert {:ok, default_candidates} = SymphonyElixir.Tracker.fetch_candidate_issues()
+    assert Enum.map(default_candidates, & &1.identifier) == ["DEV-241", "DEV-285", "DEV-300", "DEV-287"]
+
+    write_workflow_file!(Workflow.workflow_file_path(),
+      tracker_kind: "memory",
+      tracker_include_issue_identifiers: [" dev-241 ", "DEV-300", "", "DEV-300"]
+    )
+
+    assert Config.settings!().tracker.include_issue_identifiers == ["DEV-241", "DEV-300"]
+
+    assert {:ok, constrained_candidates} = SymphonyElixir.Tracker.fetch_candidate_issues()
+    assert Enum.map(constrained_candidates, & &1.identifier) == ["DEV-241", "DEV-300"]
+
+    assert {:ok, constrained_by_state} =
+             SymphonyElixir.Tracker.fetch_issues_by_states(["Planning", "Ready For Work", "Rework"])
+
+    assert Enum.map(constrained_by_state, & &1.identifier) == ["DEV-241", "DEV-300"]
+
+    assert {:ok, constrained_by_id} =
+             SymphonyElixir.Tracker.fetch_issue_states_by_ids(["issue-dev-241", "issue-dev-285", "issue-dev-300"])
+
+    assert Enum.map(constrained_by_id, & &1.identifier) == ["DEV-241", "DEV-300"]
+
+    for issue_list <- [constrained_candidates, constrained_by_state, constrained_by_id] do
+      refute Enum.any?(issue_list, &(&1.identifier in ["DEV-285", "DEV-287"]))
+    end
+  end
+
   test "linear adapter delegates reads and validates mutation responses" do
     Application.put_env(:symphony_elixir, :linear_client_module, FakeLinearClient)
 
@@ -356,6 +397,45 @@ defmodule SymphonyElixir.ExtensionsTest do
     )
 
     assert {:error, :issue_update_failed} = Adapter.update_issue_state("issue-1", "Odd")
+  end
+
+  test "linear adapter constrains validation fetches by configured issue identifiers" do
+    Application.put_env(:symphony_elixir, :linear_client_module, FakeLinearClient)
+
+    write_workflow_file!(Workflow.workflow_file_path(),
+      tracker_kind: "linear",
+      tracker_routing: "delegate",
+      tracker_include_issue_identifiers: ["dev-241", "DEV-300"]
+    )
+
+    issues = [
+      %Issue{id: "issue-dev-241", identifier: "DEV-241", state: "Planning"},
+      %Issue{id: "issue-dev-285", identifier: "DEV-285", state: "In Progress"},
+      %Issue{id: "issue-dev-300", identifier: "DEV-300", state: "Ready For Work"},
+      %Issue{id: "issue-dev-287", identifier: "DEV-287", state: "Rework"}
+    ]
+
+    Process.put({FakeLinearClient, :candidate_issues}, issues)
+    Process.put({FakeLinearClient, :issues_by_states}, issues)
+    Process.put({FakeLinearClient, :issue_states_by_ids}, issues)
+
+    assert {:ok, candidate_issues} = Adapter.fetch_candidate_issues()
+    assert Enum.map(candidate_issues, & &1.identifier) == ["DEV-241", "DEV-300"]
+    assert_receive :fetch_candidate_issues_called
+
+    assert {:ok, terminal_issues} = Adapter.fetch_issues_by_states(["Done"])
+    assert Enum.map(terminal_issues, & &1.identifier) == ["DEV-241", "DEV-300"]
+    assert_receive {:fetch_issues_by_states_called, ["Done"]}
+
+    assert {:ok, refreshed_issues} =
+             Adapter.fetch_issue_states_by_ids(["issue-dev-241", "issue-dev-285", "issue-dev-300"])
+
+    assert Enum.map(refreshed_issues, & &1.identifier) == ["DEV-241", "DEV-300"]
+    assert_receive {:fetch_issue_states_by_ids_called, ["issue-dev-241", "issue-dev-285", "issue-dev-300"]}
+
+    refute Enum.any?(candidate_issues, &(&1.identifier in ["DEV-285", "DEV-287"]))
+    refute Enum.any?(terminal_issues, &(&1.identifier in ["DEV-285", "DEV-287"]))
+    refute Enum.any?(refreshed_issues, &(&1.identifier in ["DEV-285", "DEV-287"]))
   end
 
   test "phoenix observability api preserves state, issue, and refresh responses" do
