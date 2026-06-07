@@ -541,12 +541,14 @@ defmodule SymphonyElixir.Orchestrator do
 
         stop_runtime_session(running_entry)
 
-        if cleanup_workspace do
-          cleanup_issue_workspace(identifier, worker_host)
-        end
-
         if is_pid(pid) do
           terminate_task(pid)
+        end
+
+        run_after_run_finalizer(running_entry)
+
+        if cleanup_workspace do
+          cleanup_issue_workspace(identifier, worker_host)
         end
 
         if is_reference(ref) do
@@ -578,6 +580,25 @@ defmodule SymphonyElixir.Orchestrator do
   end
 
   defp stop_runtime_session(_running_entry), do: :ok
+
+  defp run_after_run_finalizer(%{workspace_path: workspace_path} = running_entry)
+       when is_binary(workspace_path) do
+    Workspace.run_after_run_hook(
+      workspace_path,
+      Map.get(running_entry, :issue) || Map.get(running_entry, :identifier),
+      Map.get(running_entry, :worker_host)
+    )
+  rescue
+    error ->
+      Logger.debug("Failed to run after_run finalizer during task teardown: #{Exception.message(error)}")
+      :ok
+  catch
+    kind, reason ->
+      Logger.debug("Failed to run after_run finalizer during task teardown: #{inspect({kind, reason})}")
+      :ok
+  end
+
+  defp run_after_run_finalizer(_running_entry), do: :ok
 
   defp reconcile_stalled_running_issues(%State{} = state) do
     timeout_ms = config_runtime_stall_timeout_ms(state.config)

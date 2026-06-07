@@ -649,6 +649,90 @@ defmodule SymphonyElixir.RuntimeTest do
     end
   end
 
+  test "droid runtime refreshes activity while silent long-running exec remains alive" do
+    test_root =
+      Path.join(
+        System.tmp_dir!(),
+        "symphony-elixir-runtime-droid-silent-heartbeat-#{System.unique_integer([:positive])}"
+      )
+
+    previous_path = System.get_env("PATH")
+    on_exit(fn -> restore_env("PATH", previous_path) end)
+
+    try do
+      workspace_root = Path.join(test_root, "workspaces")
+      workspace = Path.join(workspace_root, "MT-DROID-SILENT")
+      droid_binary = Path.join(test_root, "droid")
+
+      File.mkdir_p!(workspace)
+      System.put_env("PATH", test_root <> ":" <> (previous_path || ""))
+      System.cmd("git", ["-C", workspace, "init", "-b", "gp-agent/MT-DROID-SILENT"], stderr_to_stdout: true)
+
+      File.write!(droid_binary, """
+      #!/bin/sh
+      sleep 0.25
+      printf '%s\\n' '{"session_id":"droid-silent-session","model_id":"custom:CLIProxyAPI-Codex-GPT-5.5-0","status":"completed","summary":"silent droid completed","result":{"ok":true}}'
+      """)
+
+      File.chmod!(droid_binary, 0o755)
+
+      write_workflow_file!(Workflow.workflow_file_path(),
+        runtime_adapter: "droid",
+        workspace_root: workspace_root,
+        droid_command: "droid",
+        droid_turn_timeout_ms: 1_000,
+        droid_read_timeout_ms: 50,
+        droid_stall_timeout_ms: 100
+      )
+
+      issue = %Issue{
+        id: "issue-runtime-droid-silent",
+        identifier: "MT-DROID-SILENT",
+        title: "Runtime Droid silent heartbeat",
+        state: "In Progress",
+        assigned_to_worker: true
+      }
+
+      {:ok, update_agent} = Agent.start_link(fn -> [] end)
+
+      on_exit(fn ->
+        if Process.alive?(update_agent), do: Agent.stop(update_agent)
+      end)
+
+      assert {:ok, result} =
+               Runtime.run_turn(
+                 elem(Runtime.start_session(workspace), 1),
+                 "prompt",
+                 issue,
+                 on_message: fn update -> Agent.update(update_agent, &[update | &1]) end
+               )
+
+      assert result.status == "completed"
+      assert result.session_id == "droid-silent-session"
+
+      updates = Agent.get(update_agent, &Enum.reverse/1)
+
+      assert Enum.any?(updates, fn
+               %{
+                 event: :notification,
+                 payload: %{
+                   "method" => "droid/heartbeat",
+                   "params" => %{duration_ms: duration_ms, status: "running"}
+                 }
+               }
+               when is_integer(duration_ms) and duration_ms >= 40 ->
+                 true
+
+               _ ->
+                 false
+             end)
+
+      refute Enum.any?(updates, &(&1[:event] == :turn_timed_out))
+    after
+      File.rm_rf(test_root)
+    end
+  end
+
   test "real droid timeout update preserves diagnostics through retry and presenter payloads" do
     test_root =
       Path.join(
@@ -685,8 +769,8 @@ defmodule SymphonyElixir.RuntimeTest do
         runtime_adapter: "droid",
         workspace_root: workspace_root,
         droid_command: "droid",
-        droid_turn_timeout_ms: 100,
-        droid_stall_timeout_ms: 100,
+        droid_turn_timeout_ms: 300,
+        droid_stall_timeout_ms: 300,
         max_retry_backoff_ms: 10_000
       )
 
@@ -770,7 +854,7 @@ defmodule SymphonyElixir.RuntimeTest do
         if Process.alive?(update_agent), do: Agent.stop(update_agent)
       end)
 
-      assert {:error, {:droid_timeout, 100}} =
+      assert {:error, {:droid_timeout, 300}} =
                Runtime.run_turn(session, "prompt", issue,
                  attempt: 2,
                  on_message: fn update ->
@@ -784,7 +868,7 @@ defmodule SymphonyElixir.RuntimeTest do
       assert_receive {:droid_update,
                       %{
                         event: :turn_timed_out,
-                        timeout_reason: "droid timed out after 100ms",
+                        timeout_reason: "droid timed out after 300ms",
                         execution_identity: %{issue_identifier: "MT-DROID-RETRY"},
                         branch: "gp-agent/MT-DROID-RETRY"
                       }},
@@ -799,7 +883,7 @@ defmodule SymphonyElixir.RuntimeTest do
         end)
 
       assert %{
-               timeout_reason: "droid timed out after 100ms",
+               timeout_reason: "droid timed out after 300ms",
                status: "timed_out",
                execution_identity: %{issue_identifier: "MT-DROID-RETRY"},
                branch: "gp-agent/MT-DROID-RETRY",
@@ -808,7 +892,7 @@ defmodule SymphonyElixir.RuntimeTest do
 
       {:noreply, state} =
         Orchestrator.handle_info(
-          {:DOWN, ref, :process, agent_pid, {%RuntimeError{message: "Agent run failed: {:droid_timeout, 100}"}, []}},
+          {:DOWN, ref, :process, agent_pid, {%RuntimeError{message: "Agent run failed: {:droid_timeout, 300}"}, []}},
           state_after_timeout
         )
 
@@ -820,7 +904,7 @@ defmodule SymphonyElixir.RuntimeTest do
                attempt: 2,
                identifier: "MT-DROID-RETRY",
                status: "timed_out",
-               timeout_reason: "droid timed out after 100ms",
+               timeout_reason: "droid timed out after 300ms",
                failure_reason: nil,
                workspace_path: retry_workspace_path,
                runtime_adapter: "droid",
@@ -861,7 +945,7 @@ defmodule SymphonyElixir.RuntimeTest do
 
       assert {:ok, issue_payload} = Presenter.issue_payload("MT-DROID-RETRY", snapshot_server_name, 5_000)
       assert issue_payload.status == "timed_out"
-      assert issue_payload.timeout_reason == "droid timed out after 100ms"
+      assert issue_payload.timeout_reason == "droid timed out after 300ms"
       assert issue_payload.retry.status == "timed_out"
       assert issue_payload.retry.execution_identity.issue_identifier == "MT-DROID-RETRY"
       assert issue_payload.retry.branch == "gp-agent/MT-DROID-RETRY"

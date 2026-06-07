@@ -91,7 +91,7 @@ defmodule SymphonyElixir.Runtime.Droid do
     case start_port(session, settings, argv, log_path, issue, session_id) do
       {:ok, port} ->
         track_active_cleanup_context(session, Map.put(cleanup_context, :port, port))
-        await_completion(port, settings.turn_timeout_ms, "", started_at_ms, metadata, on_message, cleanup_context)
+        await_completion(port, settings, "", started_at_ms, metadata, on_message, cleanup_context)
 
       {:error, reason} ->
         emit_message(on_message, :startup_failed, metadata, %{reason: reason})
@@ -170,68 +170,168 @@ defmodule SymphonyElixir.Runtime.Droid do
     SSH.start_port(worker_host, command, line: @port_line_bytes)
   end
 
-  defp await_completion(port, timeout_ms, output, started_at_ms, metadata, on_message, cleanup_context) do
-    receive do
-      {^port, {:data, {:eol, chunk}}} ->
-        await_completion(
-          port,
-          timeout_ms,
-          output <> to_string(chunk) <> "\n",
-          started_at_ms,
-          metadata,
-          on_message,
-          cleanup_context
-        )
+  defp await_completion(port, settings, output, started_at_ms, metadata, on_message, cleanup_context) do
+    elapsed_ms = System.monotonic_time(:millisecond) - started_at_ms
+    remaining_ms = settings.turn_timeout_ms - elapsed_ms
 
-      {^port, {:data, {:noeol, chunk}}} ->
-        await_completion(
-          port,
-          timeout_ms,
-          output <> to_string(chunk),
-          started_at_ms,
-          metadata,
-          on_message,
-          cleanup_context
-        )
+    if remaining_ms <= 0 do
+      handle_turn_timeout(port, settings.turn_timeout_ms, output, started_at_ms, metadata, on_message, cleanup_context)
+    else
+      receive_timeout_ms = min(heartbeat_interval_ms(settings), remaining_ms)
 
-      {^port, {:exit_status, status}} ->
-        duration_ms = System.monotonic_time(:millisecond) - started_at_ms
-        handle_exit_status(status, output, duration_ms, metadata, on_message)
-    after
-      timeout_ms ->
-        duration_ms = System.monotonic_time(:millisecond) - started_at_ms
-        timeout_reason = "droid timed out after #{timeout_ms}ms"
-        timeout_metadata = timeout_metadata(output, duration_ms, timeout_reason, metadata)
+      receive do
+        {^port, {:data, {:eol, chunk}}} ->
+          output = output <> to_string(chunk) <> "\n"
+          previous_metadata = metadata
+          duration_ms = System.monotonic_time(:millisecond) - started_at_ms
+          metadata = output_metadata(output, duration_ms, metadata)
+          emit_new_runtime_evidence_notifications(on_message, previous_metadata, metadata)
+          emit_output_activity(on_message, metadata, duration_ms)
 
-        stop_port(port, cleanup_context)
+          await_completion(
+            port,
+            settings,
+            output,
+            started_at_ms,
+            metadata,
+            on_message,
+            cleanup_context
+          )
 
-        reason = {:droid_timeout, timeout_ms}
+        {^port, {:data, {:noeol, chunk}}} ->
+          output = output <> to_string(chunk)
+          previous_metadata = metadata
+          duration_ms = System.monotonic_time(:millisecond) - started_at_ms
+          metadata = output_metadata(output, duration_ms, metadata)
+          emit_new_runtime_evidence_notifications(on_message, previous_metadata, metadata)
+          emit_output_activity(on_message, metadata, duration_ms)
 
-        emit_timeout_identity_notification(on_message, timeout_metadata)
+          await_completion(
+            port,
+            settings,
+            output,
+            started_at_ms,
+            metadata,
+            on_message,
+            cleanup_context
+          )
 
-        emit_message(on_message, :turn_timed_out, timeout_metadata, %{
-          reason: reason,
-          timeout_reason: timeout_reason,
-          duration_ms: duration_ms,
-          raw: output,
-          payload: %{timeout_ms: timeout_ms, duration_ms: duration_ms, timeout_reason: timeout_reason}
-        })
+        {^port, {:exit_status, status}} ->
+          duration_ms = System.monotonic_time(:millisecond) - started_at_ms
+          handle_exit_status(status, output, duration_ms, metadata, on_message)
+      after
+        receive_timeout_ms ->
+          duration_ms = System.monotonic_time(:millisecond) - started_at_ms
+          metadata = output_metadata(output, duration_ms, metadata)
+          emit_heartbeat(on_message, metadata, settings, duration_ms)
 
-        {:error, reason}
+          await_completion(
+            port,
+            settings,
+            output,
+            started_at_ms,
+            metadata,
+            on_message,
+            cleanup_context
+          )
+      end
     end
   end
 
+  defp handle_turn_timeout(port, timeout_ms, output, started_at_ms, metadata, on_message, cleanup_context) do
+    duration_ms = System.monotonic_time(:millisecond) - started_at_ms
+    timeout_reason = "droid timed out after #{timeout_ms}ms"
+    timeout_metadata = timeout_metadata(output, duration_ms, timeout_reason, metadata)
+
+    stop_port(port, cleanup_context)
+
+    reason = {:droid_timeout, timeout_ms}
+
+    emit_timeout_identity_notification(on_message, timeout_metadata)
+
+    emit_message(on_message, :turn_timed_out, timeout_metadata, %{
+      reason: reason,
+      timeout_reason: timeout_reason,
+      duration_ms: duration_ms,
+      raw: output,
+      payload: %{timeout_ms: timeout_ms, duration_ms: duration_ms, timeout_reason: timeout_reason}
+    })
+
+    {:error, reason}
+  end
+
   defp timeout_metadata(output, duration_ms, timeout_reason, metadata) do
+    output
+    |> output_metadata(duration_ms, metadata)
+    |> Map.put(:timeout_reason, timeout_reason)
+  end
+
+  defp output_metadata(output, duration_ms, metadata) do
     execution_identity = parse_execution_identity(output)
     branch = parse_branch(output)
     exit_code = parse_exit_code(output)
 
     metadata
     |> Map.put(:duration_ms, duration_ms)
-    |> Map.put(:timeout_reason, timeout_reason)
     |> maybe_put(:exit_code, exit_code)
     |> maybe_put(:execution_identity, execution_identity)
     |> maybe_put(:branch, branch)
+  end
+
+  defp heartbeat_interval_ms(settings) do
+    read_timeout_ms = positive_integer_or(settings.read_timeout_ms, 5_000)
+
+    case settings.stall_timeout_ms do
+      stall_timeout_ms when is_integer(stall_timeout_ms) and stall_timeout_ms > 0 ->
+        max(10, min(read_timeout_ms, max(1, div(stall_timeout_ms, 2))))
+
+      _ ->
+        max(10, read_timeout_ms)
+    end
+  end
+
+  defp positive_integer_or(value, _fallback) when is_integer(value) and value > 0, do: value
+  defp positive_integer_or(_value, fallback), do: fallback
+
+  defp emit_heartbeat(on_message, metadata, settings, duration_ms) do
+    emit_message(on_message, :notification, metadata, %{
+      payload: %{
+        "method" => "droid/heartbeat",
+        "params" => %{
+          status: "running",
+          duration_ms: duration_ms,
+          turn_timeout_ms: settings.turn_timeout_ms,
+          stall_timeout_ms: settings.stall_timeout_ms
+        }
+      }
+    })
+  end
+
+  defp emit_output_activity(on_message, metadata, duration_ms) do
+    emit_message(on_message, :notification, metadata, %{
+      payload: %{
+        "method" => "droid/output_activity",
+        "params" => %{
+          status: "running",
+          duration_ms: duration_ms
+        }
+      }
+    })
+  end
+
+  defp emit_new_runtime_evidence_notifications(on_message, previous_metadata, updated_metadata) do
+    if is_nil(Map.get(previous_metadata, :execution_identity)) and is_map(Map.get(updated_metadata, :execution_identity)) do
+      emit_timeout_identity_notification(on_message, updated_metadata)
+    end
+
+    if is_nil(Map.get(previous_metadata, :branch)) and is_binary(Map.get(updated_metadata, :branch)) do
+      emit_message(on_message, :notification, updated_metadata, %{
+        payload: %{
+          "method" => "droid/branch",
+          "params" => %{branch: Map.get(updated_metadata, :branch)}
+        }
+      })
+    end
   end
 
   defp emit_timeout_identity_notification(on_message, %{execution_identity: execution_identity} = metadata)

@@ -1499,6 +1499,240 @@ defmodule SymphonyElixir.OrchestratorStatusTest do
     assert remaining_ms <= 10_500
   end
 
+  test "orchestrator keeps silent droid workers alive when heartbeat refreshed activity" do
+    write_workflow_file!(Workflow.workflow_file_path(),
+      tracker_kind: "memory",
+      runtime_adapter: "droid",
+      droid_stall_timeout_ms: 100,
+      max_retry_backoff_ms: 10_000,
+      poll_interval_ms: 60_000
+    )
+
+    issue_id = "issue-droid-heartbeat"
+    issue = %Issue{id: issue_id, identifier: "MT-DROID-HEARTBEAT", state: "In Progress", assigned_to_worker: true}
+    Application.put_env(:symphony_elixir, :memory_tracker_issues, [issue])
+
+    orchestrator_name = Module.concat(__MODULE__, :DroidHeartbeatOrchestrator)
+    {:ok, pid} = Orchestrator.start_link(name: orchestrator_name)
+
+    on_exit(fn ->
+      Application.put_env(:symphony_elixir, :memory_tracker_issues, [])
+
+      if Process.alive?(pid) do
+        Process.exit(pid, :normal)
+      end
+    end)
+
+    worker_pid =
+      spawn(fn ->
+        receive do
+          :done -> :ok
+        end
+      end)
+
+    on_exit(fn ->
+      if Process.alive?(worker_pid) do
+        Process.exit(worker_pid, :kill)
+      end
+    end)
+
+    stale_started_at = DateTime.add(DateTime.utc_now(), -5, :second)
+    initial_state = :sys.get_state(pid)
+
+    running_entry = %{
+      pid: worker_pid,
+      ref: make_ref(),
+      identifier: issue.identifier,
+      issue: issue,
+      worker_host: nil,
+      workspace_path: "/tmp/MT-DROID-HEARTBEAT",
+      runtime_adapter: "droid",
+      phase: "implementation",
+      status: "running",
+      session_id: "droid-MT-DROID-HEARTBEAT-run",
+      last_codex_message: nil,
+      last_codex_timestamp: stale_started_at,
+      last_codex_event: :session_started,
+      codex_app_server_pid: nil,
+      codex_input_tokens: 0,
+      codex_output_tokens: 0,
+      codex_total_tokens: 0,
+      codex_last_reported_input_tokens: 0,
+      codex_last_reported_output_tokens: 0,
+      codex_last_reported_total_tokens: 0,
+      model_id: "custom:CLIProxyAPI-Codex-GPT-5.5-0",
+      log_path: "/tmp/MT-DROID-HEARTBEAT/.symphony/droid/run.log",
+      exit_code: nil,
+      duration_ms: nil,
+      droid_command: "droid",
+      droid_argv: ["exec", "--cwd", "/tmp/MT-DROID-HEARTBEAT", "--output-format", "json"],
+      execution_identity: nil,
+      branch: nil,
+      failure_reason: nil,
+      timeout_reason: nil,
+      turn_count: 1,
+      retry_attempt: 1,
+      started_at: stale_started_at
+    }
+
+    :sys.replace_state(pid, fn _ ->
+      %{
+        initial_state
+        | running: %{issue_id => running_entry},
+          claimed: MapSet.put(initial_state.claimed, issue_id)
+      }
+    end)
+
+    send(
+      pid,
+      {:codex_worker_update, issue_id,
+       %{
+         event: :notification,
+         runtime_adapter: "droid",
+         session_id: "droid-MT-DROID-HEARTBEAT-run",
+         timestamp: DateTime.utc_now(),
+         payload: %{"method" => "droid/heartbeat", "params" => %{status: "running", duration_ms: 125}}
+       }}
+    )
+
+    Process.sleep(20)
+    send(pid, :run_poll_cycle)
+    Process.sleep(100)
+    state = :sys.get_state(pid)
+
+    assert Process.alive?(worker_pid)
+    assert Map.has_key?(state.running, issue_id)
+    refute Map.has_key?(state.retry_attempts, issue_id)
+  end
+
+  test "orchestrator droid stall timeout runs after_run cleanup before retry diagnostics" do
+    test_root =
+      Path.join(
+        System.tmp_dir!(),
+        "symphony-elixir-droid-stall-after-run-#{System.unique_integer([:positive])}"
+      )
+
+    try do
+      Application.put_env(:symphony_elixir, :memory_tracker_issues, [])
+
+      workspace_root = Path.join(test_root, "workspaces")
+      workspace = Path.join(workspace_root, "DEV-STALL-FINALIZER")
+      slot_marker = Path.join(workspace, ".symphony-worker-slot")
+      after_run_marker = Path.join(test_root, "after-run.log")
+
+      File.mkdir_p!(workspace)
+      File.write!(slot_marker, "11\n")
+
+      write_workflow_file!(Workflow.workflow_file_path(),
+        tracker_kind: "memory",
+        runtime_adapter: "droid",
+        workspace_root: workspace_root,
+        droid_stall_timeout_ms: 50,
+        max_retry_backoff_ms: 10_000,
+        poll_interval_ms: 60_000,
+        hook_after_run: "printf 'after-run\\n' >> #{after_run_marker}; rm -f .symphony-worker-slot"
+      )
+
+      issue_id = "issue-droid-stall-finalizer"
+      issue = %Issue{id: issue_id, identifier: "DEV-STALL-FINALIZER", state: "In Progress", assigned_to_worker: true}
+      orchestrator_name = Module.concat(__MODULE__, :DroidStallAfterRunOrchestrator)
+      {:ok, pid} = Orchestrator.start_link(name: orchestrator_name)
+
+      on_exit(fn ->
+        if Process.alive?(pid) do
+          Process.exit(pid, :normal)
+        end
+      end)
+
+      worker_pid =
+        spawn(fn ->
+          receive do
+            :done -> :ok
+          end
+        end)
+
+      on_exit(fn ->
+        if Process.alive?(worker_pid) do
+          Process.exit(worker_pid, :kill)
+        end
+      end)
+
+      stale_activity_at = DateTime.add(DateTime.utc_now(), -5, :second)
+      initial_state = :sys.get_state(pid)
+
+      running_entry = %{
+        pid: worker_pid,
+        ref: make_ref(),
+        identifier: issue.identifier,
+        issue: issue,
+        worker_host: nil,
+        workspace_path: workspace,
+        runtime_adapter: "droid",
+        phase: "implementation",
+        status: "running",
+        session_id: "droid-DEV-STALL-FINALIZER-run",
+        last_codex_message: nil,
+        last_codex_timestamp: stale_activity_at,
+        last_codex_event: :session_started,
+        codex_app_server_pid: nil,
+        codex_input_tokens: 0,
+        codex_output_tokens: 0,
+        codex_total_tokens: 0,
+        codex_last_reported_input_tokens: 0,
+        codex_last_reported_output_tokens: 0,
+        codex_last_reported_total_tokens: 0,
+        model_id: "custom:CLIProxyAPI-Codex-GPT-5.5-0",
+        log_path: Path.join([workspace, ".symphony", "droid", "run.log"]),
+        exit_code: nil,
+        duration_ms: nil,
+        droid_command: "droid",
+        droid_argv: ["exec", "--cwd", workspace, "--output-format", "json"],
+        execution_identity: nil,
+        branch: nil,
+        failure_reason: nil,
+        timeout_reason: nil,
+        turn_count: 1,
+        retry_attempt: 1,
+        started_at: stale_activity_at
+      }
+
+      :sys.replace_state(pid, fn _ ->
+        %{
+          initial_state
+          | running: %{issue_id => running_entry},
+            claimed: MapSet.put(initial_state.claimed, issue_id)
+        }
+      end)
+
+      send(pid, :run_poll_cycle)
+
+      snapshot =
+        wait_for_snapshot(
+          pid,
+          fn
+            %{retrying: [%{issue_id: ^issue_id, status: "timed_out"}]} -> true
+            _ -> false
+          end,
+          1_000
+        )
+
+      refute Process.alive?(worker_pid)
+      assert File.read!(after_run_marker) == "after-run\n"
+      refute File.exists?(slot_marker)
+
+      assert [
+               %{
+                 issue_id: ^issue_id,
+                 status: "timed_out",
+                 timeout_reason: "stalled for " <> _,
+                 workspace_path: ^workspace
+               }
+             ] = snapshot.retrying
+    after
+      File.rm_rf(test_root)
+    end
+  end
+
   test "orchestrator droid stall timeout cleans SSH process tree before retry diagnostics" do
     test_root =
       Path.join(

@@ -564,6 +564,80 @@ defmodule SymphonyElixir.CoreTest do
     refute Process.alive?(agent_pid)
   end
 
+  test "status-stop reconciliation runs after_run cleanup before becoming idle" do
+    test_root =
+      Path.join(
+        System.tmp_dir!(),
+        "symphony-elixir-status-stop-after-run-#{System.unique_integer([:positive])}"
+      )
+
+    issue_id = "issue-status-stop"
+    issue_identifier = "MT-STOP"
+    workspace_root = Path.join(test_root, "workspaces")
+    workspace = Path.join(workspace_root, issue_identifier)
+    after_run_marker = Path.join(test_root, "after-run.log")
+    slot_marker = Path.join(workspace, ".symphony-worker-slot")
+
+    try do
+      File.mkdir_p!(workspace)
+      File.write!(slot_marker, "11\n")
+
+      write_workflow_file!(Workflow.workflow_file_path(),
+        workspace_root: workspace_root,
+        tracker_active_states: ["In Progress"],
+        tracker_terminal_states: ["Done"],
+        hook_after_run: "printf 'after-run\\n' >> #{after_run_marker}; rm -f .symphony-worker-slot"
+      )
+
+      agent_pid =
+        spawn(fn ->
+          receive do
+            :stop -> :ok
+          end
+        end)
+
+      state = %Orchestrator.State{
+        config: Config.settings!(),
+        running: %{
+          issue_id => %{
+            pid: agent_pid,
+            ref: nil,
+            identifier: issue_identifier,
+            issue: %Issue{id: issue_id, state: "In Progress", identifier: issue_identifier},
+            worker_host: nil,
+            workspace_path: workspace,
+            runtime_adapter: "droid",
+            session_id: "droid-MT-STOP-run",
+            started_at: DateTime.utc_now()
+          }
+        },
+        claimed: MapSet.new([issue_id]),
+        codex_totals: %{input_tokens: 0, output_tokens: 0, total_tokens: 0, seconds_running: 0},
+        retry_attempts: %{}
+      }
+
+      issue = %Issue{
+        id: issue_id,
+        identifier: issue_identifier,
+        state: "Human Review",
+        title: "Stopped by status",
+        labels: [],
+        assigned_to_worker: true
+      }
+
+      updated_state = Orchestrator.reconcile_issue_states_for_test([issue], state)
+
+      refute Map.has_key?(updated_state.running, issue_id)
+      refute MapSet.member?(updated_state.claimed, issue_id)
+      refute Process.alive?(agent_pid)
+      assert File.exists?(workspace)
+      assert File.read!(after_run_marker) == "after-run\n"
+      refute File.exists?(slot_marker)
+    after
+      File.rm_rf(test_root)
+    end
+  end
+
   test "normal worker exit schedules active-state continuation retry" do
     issue_id = "issue-resume"
     ref = make_ref()
