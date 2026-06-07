@@ -161,9 +161,11 @@ codex:
   command: "$CODEX_BIN --config 'model=\"gpt-5.5\"' app-server"
 ```
 
-- If `WORKFLOW.md` is missing or has invalid YAML at startup, Symphony does not boot.
-- If a later reload fails, Symphony keeps running with the last known good workflow and logs the
-  reload error until the file is fixed.
+- If `WORKFLOW.md` is missing, unreadable, malformed, or has invalid config during supervised
+  cold start, Symphony starts fail-closed: API/dashboard snapshots stay available with
+  `runtime.configuration_error`, and polling/dispatch remains blocked until a valid workflow loads.
+- If a later reload fails, Symphony keeps running with the last known good workflow available for
+  snapshots, records the reload error, and resumes dispatch only after the file is fixed.
 - `server.port` or CLI `--port` enables the optional Phoenix LiveView dashboard and JSON API at
   `/`, `/api/v1/state`, `/api/v1/<issue_identifier>`, and `/api/v1/refresh`.
 
