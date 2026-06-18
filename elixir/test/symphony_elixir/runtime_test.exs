@@ -290,34 +290,188 @@ defmodule SymphonyElixir.RuntimeTest do
     end
   end
 
-  test "droid mission argv preserves supported CLIProxyAPI models without forbidden spec flags" do
+  test "droid planning uses stream jsonrpc and initializes spec mode with configured model" do
     test_root =
       Path.join(
         System.tmp_dir!(),
-        "symphony-elixir-runtime-droid-mission-#{System.unique_integer([:positive])}"
+        "symphony-elixir-runtime-droid-planning-jsonrpc-#{System.unique_integer([:positive])}"
+      )
+
+    previous_path = System.get_env("PATH")
+    on_exit(fn -> restore_env("PATH", previous_path) end)
+
+    try do
+      workspace_root = Path.join(test_root, "workspaces")
+      workspace = Path.join(workspace_root, "MT-DROID-PLAN")
+      droid_binary = Path.join(test_root, "droid")
+      droid_trace_file = Path.join(test_root, "droid-planning.trace")
+      default_model = "custom:CLIProxyAPI-Codex-GPT-5.5-0"
+      spec_model = "custom:CLIProxyAPI-Claude-Opus-4.8-0"
+
+      File.mkdir_p!(workspace)
+      System.put_env("PATH", test_root <> ":" <> (previous_path || ""))
+
+      File.write!(droid_binary, """
+      #!/bin/sh
+      printf 'ARGV:%s\\n' "$*" >> "#{droid_trace_file}"
+      printf 'CWD:%s\\n' "$PWD" >> "#{droid_trace_file}"
+      saw_permission=0
+      saw_ask=0
+
+      while IFS= read -r line; do
+        printf 'STDIN:%s\\n' "$line" >> "#{droid_trace_file}"
+
+        case "$line" in
+          *droid.initialize_session*)
+            printf '%s\\n' '{"jsonrpc":"2.0","id":"symphony-droid-init","result":{"sessionId":"droid-plan-session","session":{"messages":[]},"settings":{}}}'
+            ;;
+          *droid.add_user_message*)
+            printf '%s\\n' '{"jsonrpc":"2.0","id":"symphony-droid-add-user-message","result":{"queued":true}}'
+            printf '%s\\n' '{"jsonrpc":"2.0","method":"droid.session_notification","params":{"sessionId":"droid-plan-session","notification":{"type":"assistant_text_delta","messageId":"msg-1","blockIndex":0,"textDelta":"Planning summary"}}}'
+            printf '%s\\n' '{"jsonrpc":"2.0","method":"droid.request_permission","id":"permission-1","params":{"toolUses":[{"toolUse":{"type":"tool_use","id":"tool-1","name":"exec","input":{"command":"echo blocked"}},"confirmationType":"exec","details":{"type":"exec","fullCommand":"echo blocked","command":"echo blocked"}}],"options":[{"id":"cancel","label":"Cancel"}]}}'
+            printf '%s\\n' '{"jsonrpc":"2.0","method":"droid.ask_user","id":"ask-1","params":{"toolCallId":"ask-tool-1","questions":[{"index":1,"topic":"Approach","question":"Which approach should I use?","options":["A","B"]}]}}'
+            ;;
+          *permission-1*)
+            saw_permission=1
+            ;;
+          *ask-1*)
+            saw_ask=1
+            ;;
+          *droid.close_session*)
+            printf '%s\\n' '{"jsonrpc":"2.0","id":"symphony-droid-close-session","result":{"success":true}}'
+            exit 0
+            ;;
+        esac
+
+        if [ "$saw_permission" = "1" ] && [ "$saw_ask" = "1" ]; then
+          saw_permission=done
+          saw_ask=done
+          printf '%s\\n' '{"jsonrpc":"2.0","method":"droid.session_notification","params":{"sessionId":"droid-plan-session","notification":{"type":"agent_turn_completed","reason":"end_of_turn","tokenUsage":{"inputTokens":4,"outputTokens":5,"cacheCreationTokens":0,"cacheReadTokens":0,"thinkingTokens":0}}}}'
+        fi
+      done
+      """)
+
+      File.chmod!(droid_binary, 0o755)
+
+      write_workflow_file!(Workflow.workflow_file_path(),
+        runtime_adapter: "droid",
+        workspace_root: workspace_root,
+        codex_approval_policy: "never",
+        droid_command: "droid",
+        droid_model: default_model,
+        droid_spec_model: spec_model,
+        droid_turn_timeout_ms: 2_000,
+        droid_read_timeout_ms: 50,
+        droid_stall_timeout_ms: 100
+      )
+
+      issue = %Issue{
+        id: "issue-runtime-droid-planning",
+        identifier: "MT-DROID-PLAN",
+        title: "Runtime Droid planning",
+        description: "Use Droid planning adapter",
+        state: "Planning",
+        assigned_to_worker: true
+      }
+
+      assert {:ok, session} = Runtime.start_session(workspace)
+
+      prompt = "plan with default workflow config"
+
+      assert {:ok, result} =
+               Runtime.run_turn(session, prompt, issue, on_message: fn update -> send(self(), {:droid_update, update}) end)
+
+      assert_receive {:droid_update,
+                      %{
+                        event: :session_started,
+                        runtime_adapter: "droid",
+                        model_id: ^default_model,
+                        droid_argv: argv
+                      }},
+                     1_000
+
+      argv_pairs = Enum.chunk_every(argv, 2, 1, :discard)
+
+      assert ["--input-format", "stream-jsonrpc"] in argv_pairs
+      assert ["--output-format", "stream-jsonrpc"] in argv_pairs
+      refute ["--output-format", "json"] in argv_pairs
+      refute "--model" in argv
+      refute prompt in argv
+
+      assert result.session_id == "droid-plan-session"
+      assert result.model_id == spec_model
+      assert result.status == "completed"
+      assert result.summary =~ "Planning summary"
+
+      trace = File.read!(droid_trace_file)
+      assert trace =~ "ARGV:exec --cwd "
+      assert trace =~ "--input-format stream-jsonrpc"
+      assert trace =~ "--output-format stream-jsonrpc"
+
+      frames =
+        trace
+        |> String.split("\n", trim: true)
+        |> Enum.filter(&String.starts_with?(&1, "STDIN:"))
+        |> Enum.map(fn line ->
+          line
+          |> String.trim_leading("STDIN:")
+          |> Jason.decode!()
+        end)
+
+      init_frame = Enum.find(frames, &(&1["method"] == "droid.initialize_session"))
+      add_user_frame = Enum.find(frames, &(&1["method"] == "droid.add_user_message"))
+      permission_frame = Enum.find(frames, &(&1["id"] == "permission-1"))
+      ask_user_frame = Enum.find(frames, &(&1["id"] == "ask-1"))
+      close_frame = Enum.find(frames, &(&1["method"] == "droid.close_session"))
+
+      assert %{
+               "params" => %{
+                 "interactionMode" => "spec",
+                 "specModeModelId" => ^spec_model,
+                 "specModeReasoningEffort" => "high",
+                 "cwd" => _cwd,
+                 "machineId" => machine_id
+               }
+             } = init_frame
+
+      assert is_binary(machine_id) and machine_id != ""
+      assert get_in(add_user_frame, ["params", "text"]) == prompt
+
+      assert get_in(permission_frame, ["result", "selectedOption"]) == "cancel"
+
+      assert [%{"answer" => canned_answer, "index" => 1, "question" => "Which approach should I use?"}] =
+               get_in(ask_user_frame, ["result", "answers"])
+
+      assert canned_answer =~ "non-interactive"
+
+      assert get_in(close_frame, ["params", "reason"]) == "other"
+
+      ask_user_index = Enum.find_index(frames, &(&1["id"] == "ask-1"))
+      close_index = Enum.find_index(frames, &(&1["method"] == "droid.close_session"))
+      assert close_index > ask_user_index
+    after
+      File.rm_rf(test_root)
+    end
+  end
+
+  test "droid non-planning mission argv remains buffered json byte identical" do
+    test_root =
+      Path.join(
+        System.tmp_dir!(),
+        "symphony-elixir-runtime-droid-nonplanning-#{System.unique_integer([:positive])}"
       )
 
     try do
       workspace_root = Path.join(test_root, "workspaces")
       workspace = Path.join(workspace_root, "MT-DROID-MISSION")
       droid_binary = Path.join(test_root, "droid")
-      droid_trace_file = Path.join(test_root, "droid-mission.trace")
+      droid_trace_file = Path.join(test_root, "droid-nonplanning.trace")
       cli_proxy_model = "custom:CLIProxyAPI-Codex-GPT-5.5-0"
 
       File.mkdir_p!(workspace)
 
       File.write!(droid_binary, """
       #!/bin/sh
-      case " $* " in
-        *" --mission "*)
-          case " $* " in
-            *" --spec-model "*|*" --use-spec "*)
-              printf 'Invalid flags: --mission cannot be used with --use-spec or --spec-model.\\n' >&2
-              exit 1
-              ;;
-          esac
-          ;;
-      esac
       printf 'ARGV:%s\\n' "$*" >> "#{droid_trace_file}"
       printf '%s\\n' '{"session_id":"droid-mission-session","model_id":"#{cli_proxy_model}","status":"completed","summary":"Droid mission completed","result":{"ok":true}}'
       """)
@@ -331,7 +485,7 @@ defmodule SymphonyElixir.RuntimeTest do
         droid_mission: true,
         droid_worker_model: cli_proxy_model,
         droid_validator_model: cli_proxy_model,
-        droid_spec_model: cli_proxy_model
+        droid_spec_model: "custom:CLIProxyAPI-Claude-Opus-4.8-0"
       )
 
       issue = %Issue{
@@ -339,37 +493,62 @@ defmodule SymphonyElixir.RuntimeTest do
         identifier: "MT-DROID-MISSION",
         title: "Runtime Droid mission",
         description: "Use Droid mission adapter",
-        state: "Planning",
+        state: "In Progress",
         assigned_to_worker: true
       }
 
       assert {:ok, session} = Runtime.start_session(workspace)
 
+      prompt = "ship with default workflow config"
+
       assert {:ok, _result} =
-               Runtime.run_turn(session, "plan with default workflow config", issue, on_message: fn update -> send(self(), {:droid_update, update}) end)
+               Runtime.run_turn(session, prompt, issue, on_message: fn update -> send(self(), {:droid_update, update}) end)
 
       assert_receive {:droid_update,
                       %{
                         event: :session_started,
                         runtime_adapter: "droid",
+                        session_id: session_id,
                         model_id: ^cli_proxy_model,
                         droid_argv: argv
                       }},
                      1_000
 
-      argv_pairs = Enum.chunk_every(argv, 2, 1, :discard)
+      assert {:ok, canonical_workspace} = SymphonyElixir.PathSafety.canonicalize(workspace)
 
-      assert "--mission" in argv
-      assert ["--model", cli_proxy_model] in argv_pairs
-      assert ["--worker-model", cli_proxy_model] in argv_pairs
-      assert ["--validator-model", cli_proxy_model] in argv_pairs
-      refute "--spec-model" in argv
-      refute "--use-spec" in argv
+      expected_argv = [
+        "exec",
+        "--cwd",
+        canonical_workspace,
+        "--output-format",
+        "json",
+        "--auto",
+        "medium",
+        "--model",
+        cli_proxy_model,
+        "--mission",
+        "--worker-model",
+        cli_proxy_model,
+        "--validator-model",
+        cli_proxy_model,
+        "--tag",
+        "symphony",
+        "--tag",
+        "issue:MT-DROID-MISSION",
+        "--log-group-id",
+        "symphony-#{session_id}",
+        "[prompt redacted]"
+      ]
+
+      assert argv == expected_argv
 
       trace = File.read!(droid_trace_file)
+      assert trace =~ "ARGV:" <> (expected_argv |> List.replace_at(-1, prompt) |> Enum.join(" "))
+      assert trace =~ "--output-format json"
+      assert trace =~ "--auto medium"
+      assert trace =~ "--model #{cli_proxy_model}"
       assert trace =~ "--mission"
-      assert trace =~ "--worker-model #{cli_proxy_model}"
-      assert trace =~ "--validator-model #{cli_proxy_model}"
+      refute trace =~ "stream-jsonrpc"
       refute trace =~ "--spec-model"
       refute trace =~ "--use-spec"
     after

@@ -10,6 +10,12 @@ defmodule SymphonyElixir.Runtime.Droid do
   @identity_marker "__SYMPHONY_DROID_IDENTITY__"
   @branch_marker "__SYMPHONY_DROID_BRANCH__"
   @exit_marker "__SYMPHONY_DROID_EXIT__"
+  @jsonrpc_initialize_id "symphony-droid-init"
+  @jsonrpc_add_user_message_id "symphony-droid-add-user-message"
+  @jsonrpc_close_session_id "symphony-droid-close-session"
+  @planning_spec_reasoning_effort "high"
+  @non_interactive_ask_user_answer "This is a non-interactive Planning run. Use your best judgment and record unresolved decisions under the Questions section."
+  @permission_never_comment "Symphony is running unattended with approval_policy: never, so this permission request was denied."
 
   @type session :: %{
           required(:runtime_adapter) => String.t(),
@@ -69,9 +75,10 @@ defmodule SymphonyElixir.Runtime.Droid do
   defp run_droid_exec(session, settings, prompt, issue, attempt, session_id, on_message) do
     workspace = session.workspace
     issue_identifier = issue_identifier(issue)
+    issue_state = issue_state(issue)
     log_path = droid_log_path(workspace, issue_identifier, session_id)
-    argv = droid_argv(settings, workspace, prompt, issue_identifier, session_id)
-    argv_for_log = droid_argv(settings, workspace, :redacted_prompt, issue_identifier, session_id)
+    argv = droid_argv(settings, workspace, prompt, issue_identifier, issue_state, session_id)
+    argv_for_log = droid_argv(settings, workspace, :redacted_prompt, issue_identifier, issue_state, session_id)
     metadata = base_metadata(session, issue, session_id, attempt, settings, log_path, argv_for_log)
 
     emit_message(on_message, :session_started, metadata, %{payload: %{argv: argv_for_log}})
@@ -91,11 +98,268 @@ defmodule SymphonyElixir.Runtime.Droid do
     case start_port(session, settings, argv, log_path, issue, session_id) do
       {:ok, port} ->
         track_active_cleanup_context(session, Map.put(cleanup_context, :port, port))
-        await_completion(port, settings, "", started_at_ms, metadata, on_message, cleanup_context)
+
+        if planning_state?(issue_state) do
+          await_planning_jsonrpc_completion(port, settings, prompt, issue, started_at_ms, metadata, on_message, cleanup_context)
+        else
+          await_completion(port, settings, "", started_at_ms, metadata, on_message, cleanup_context)
+        end
 
       {:error, reason} ->
         emit_message(on_message, :startup_failed, metadata, %{reason: reason})
         {:error, reason}
+    end
+  end
+
+  defp await_planning_jsonrpc_completion(port, settings, prompt, issue, started_at_ms, metadata, on_message, cleanup_context) do
+    state = %{
+      output: "",
+      pending_line: "",
+      session_id: nil,
+      model_id: planning_spec_model(settings),
+      text_chunks: [],
+      structured_output: %{},
+      usage: %{},
+      completed?: false,
+      close_sent?: false
+    }
+
+    with :ok <- send_jsonrpc_message(port, initialize_session_message(settings, metadata.workspace_path, issue)),
+         :ok <- send_jsonrpc_message(port, add_user_message_message(prompt)) do
+      await_jsonrpc_completion(port, settings, started_at_ms, metadata, on_message, cleanup_context, state)
+    else
+      {:error, reason} ->
+        duration_ms = System.monotonic_time(:millisecond) - started_at_ms
+        stop_port(port, cleanup_context)
+        emit_message(on_message, :turn_failed, metadata, %{reason: reason, duration_ms: duration_ms})
+        {:error, reason}
+    end
+  end
+
+  defp await_jsonrpc_completion(port, settings, started_at_ms, metadata, on_message, cleanup_context, state) do
+    elapsed_ms = System.monotonic_time(:millisecond) - started_at_ms
+    remaining_ms = settings.turn_timeout_ms - elapsed_ms
+
+    if remaining_ms <= 0 do
+      handle_turn_timeout(
+        port,
+        settings.turn_timeout_ms,
+        state.output <> state.pending_line,
+        started_at_ms,
+        metadata,
+        on_message,
+        cleanup_context
+      )
+    else
+      receive_timeout_ms = min(heartbeat_interval_ms(settings), remaining_ms)
+
+      receive do
+        {^port, {:data, {:eol, chunk}}} ->
+          line = state.pending_line <> to_string(chunk)
+          state = %{state | pending_line: "", output: state.output <> line <> "\n"}
+          previous_metadata = metadata
+          duration_ms = System.monotonic_time(:millisecond) - started_at_ms
+          metadata = output_metadata(state.output, duration_ms, metadata)
+          emit_new_runtime_evidence_notifications(on_message, previous_metadata, metadata)
+          emit_output_activity(on_message, metadata, duration_ms)
+
+          case handle_jsonrpc_line(port, line, metadata, on_message, state) do
+            {:ok, state} ->
+              await_jsonrpc_completion(port, settings, started_at_ms, metadata, on_message, cleanup_context, state)
+
+            {:error, reason, state} ->
+              stop_port(port, cleanup_context)
+              emit_message(on_message, :turn_failed, metadata, %{reason: reason, raw: state.output})
+              {:error, reason}
+          end
+
+        {^port, {:data, {:noeol, chunk}}} ->
+          state = %{state | pending_line: state.pending_line <> to_string(chunk)}
+
+          await_jsonrpc_completion(
+            port,
+            settings,
+            started_at_ms,
+            metadata,
+            on_message,
+            cleanup_context,
+            state
+          )
+
+        {^port, {:exit_status, status}} ->
+          duration_ms = System.monotonic_time(:millisecond) - started_at_ms
+          state = %{state | output: state.output <> state.pending_line, pending_line: ""}
+          handle_jsonrpc_exit_status(status, duration_ms, metadata, state, on_message)
+      after
+        receive_timeout_ms ->
+          duration_ms = System.monotonic_time(:millisecond) - started_at_ms
+          metadata = output_metadata(state.output <> state.pending_line, duration_ms, metadata)
+          emit_heartbeat(on_message, metadata, settings, duration_ms)
+
+          await_jsonrpc_completion(
+            port,
+            settings,
+            started_at_ms,
+            metadata,
+            on_message,
+            cleanup_context,
+            state
+          )
+      end
+    end
+  end
+
+  defp handle_jsonrpc_line(port, line, metadata, on_message, state) do
+    case Jason.decode(to_string(line)) do
+      {:ok, %{"id" => _id, "error" => error}} ->
+        {:error, {:droid_jsonrpc_error, error}, state}
+
+      {:ok, %{"id" => @jsonrpc_initialize_id, "result" => result}} ->
+        {:ok, %{state | session_id: jsonrpc_session_id(result) || state.session_id}}
+
+      {:ok, %{"method" => "droid.ask_user", "id" => id, "params" => params} = payload} ->
+        answer = ask_user_response(params)
+        :ok = send_jsonrpc_response(port, id, answer)
+
+        emit_message(on_message, :tool_input_auto_answered, metadata, %{
+          payload: payload,
+          raw: line,
+          answer: @non_interactive_ask_user_answer
+        })
+
+        {:ok, state}
+
+      {:ok, %{"method" => "droid.request_permission", "id" => id} = payload} ->
+        response = %{"selectedOption" => "cancel", "comment" => @permission_never_comment}
+        :ok = send_jsonrpc_response(port, id, response)
+
+        emit_message(on_message, :permission_auto_denied, metadata, %{
+          payload: payload,
+          raw: line,
+          decision: "cancel"
+        })
+
+        {:ok, state}
+
+      {:ok, %{"method" => "droid.session_notification"} = payload} ->
+        state = handle_jsonrpc_notification(port, payload, state)
+
+        emit_message(on_message, :notification, metadata, %{
+          payload: payload,
+          raw: line
+        })
+
+        {:ok, state}
+
+      {:ok, %{"method" => _method} = payload} ->
+        emit_message(on_message, :notification, metadata, %{
+          payload: payload,
+          raw: line
+        })
+
+        {:ok, state}
+
+      {:ok, _payload} ->
+        {:ok, state}
+
+      {:error, _reason} ->
+        {:ok, state}
+    end
+  end
+
+  defp handle_jsonrpc_notification(port, payload, state) do
+    params = Map.get(payload, "params") || %{}
+    notification = Map.get(params, "notification") || %{}
+    type = Map.get(notification, "type")
+
+    state =
+      state
+      |> maybe_put_jsonrpc_session_id(first_string(params, ["sessionId", "session_id"]))
+      |> maybe_append_jsonrpc_text(type, notification)
+      |> maybe_put_jsonrpc_structured_output(type, notification)
+      |> maybe_put_jsonrpc_usage(type, notification)
+
+    if jsonrpc_turn_completed?(type) do
+      state = %{state | completed?: true}
+
+      if state.close_sent? do
+        state
+      else
+        case send_jsonrpc_message(port, close_session_message()) do
+          :ok -> %{state | close_sent?: true}
+          {:error, _reason} -> state
+        end
+      end
+    else
+      state
+    end
+  end
+
+  defp handle_jsonrpc_exit_status(status, duration_ms, metadata, state, on_message) do
+    execution_identity = parse_execution_identity(state.output)
+    branch = parse_branch(state.output)
+    exit_code = parse_exit_code(state.output) || status
+
+    metadata =
+      metadata
+      |> Map.put(:duration_ms, duration_ms)
+      |> Map.put(:exit_code, exit_code)
+      |> Map.put(:session_id, state.session_id || metadata.session_id)
+      |> Map.put(:model_id, state.model_id)
+      |> maybe_put(:execution_identity, execution_identity)
+      |> maybe_put(:branch, branch)
+
+    cond do
+      status != 0 ->
+        reason = {:droid_exit_status, status}
+
+        emit_message(on_message, :turn_failed, metadata, %{
+          reason: reason,
+          raw: state.output,
+          payload: %{"error" => %{"message" => "droid exec exited #{status}"}, "raw" => state.output}
+        })
+
+        {:error, reason}
+
+      not state.completed? ->
+        reason = :droid_jsonrpc_incomplete
+
+        emit_message(on_message, :turn_failed, metadata, %{
+          reason: reason,
+          raw: state.output,
+          payload: %{"error" => %{"message" => "droid JSON-RPC turn ended before completion"}, "raw" => state.output}
+        })
+
+        {:error, reason}
+
+      true ->
+        payload = jsonrpc_completed_payload(state)
+        summary = Map.fetch!(payload, "summary")
+        status = Map.fetch!(payload, "status")
+
+        emit_message(on_message, :turn_completed, metadata, %{
+          payload: payload,
+          raw: state.output,
+          usage: state.usage,
+          summary: summary,
+          structured_output: Map.fetch!(payload, "result"),
+          status: status
+        })
+
+        {:ok,
+         %{
+           result: Map.fetch!(payload, "result"),
+           summary: summary,
+           status: status,
+           session_id: metadata.session_id,
+           model_id: state.model_id,
+           usage: state.usage,
+           log_path: metadata.log_path,
+           exit_code: exit_code,
+           duration_ms: duration_ms,
+           execution_identity: execution_identity,
+           branch: branch
+         }}
     end
   end
 
@@ -423,7 +687,28 @@ defmodule SymphonyElixir.Runtime.Droid do
     end
   end
 
-  defp droid_argv(settings, workspace, prompt, issue_identifier, session_id) do
+  defp droid_argv(settings, workspace, prompt, issue_identifier, issue_state, session_id) do
+    if planning_state?(issue_state) do
+      planning_jsonrpc_argv(workspace, issue_identifier, session_id)
+    else
+      buffered_json_argv(settings, workspace, prompt, issue_identifier, session_id)
+    end
+  end
+
+  defp planning_jsonrpc_argv(workspace, issue_identifier, session_id) do
+    [
+      "exec",
+      "--cwd",
+      workspace,
+      "--input-format",
+      "stream-jsonrpc",
+      "--output-format",
+      "stream-jsonrpc"
+    ]
+    |> append_common_droid_flags(issue_identifier, session_id)
+  end
+
+  defp buffered_json_argv(settings, workspace, prompt, issue_identifier, session_id) do
     base =
       [
         "exec",
@@ -441,11 +726,236 @@ defmodule SymphonyElixir.Runtime.Droid do
     |> maybe_append_flag(settings.mission, "--mission")
     |> maybe_append_model(settings.mission, "--worker-model", settings.worker_model)
     |> maybe_append_model(settings.mission, "--validator-model", settings.validator_model)
+    |> append_common_droid_flags(issue_identifier, session_id)
+    |> append_prompt(prompt)
+  end
+
+  defp append_common_droid_flags(argv, issue_identifier, session_id) do
+    argv
     |> Kernel.++(["--tag", "symphony"])
     |> Kernel.++(["--tag", "issue:#{issue_identifier}"])
     |> Kernel.++(["--log-group-id", "symphony-#{session_id}"])
-    |> append_prompt(prompt)
   end
+
+  defp initialize_session_message(settings, workspace, issue) do
+    issue_identifier = issue_identifier(issue)
+
+    %{
+      "jsonrpc" => "2.0",
+      "id" => @jsonrpc_initialize_id,
+      "method" => "droid.initialize_session",
+      "params" => %{
+        "machineId" => "symphony-orchestrator",
+        "cwd" => workspace,
+        "modelId" => settings.model,
+        "reasoningEffort" => @planning_spec_reasoning_effort,
+        "interactionMode" => "spec",
+        "specModeModelId" => planning_spec_model(settings),
+        "specModeReasoningEffort" => @planning_spec_reasoning_effort,
+        "title" => "#{issue_identifier}: #{issue_title(issue)}",
+        "tags" => [
+          %{"name" => "symphony"},
+          %{"name" => "issue:#{issue_identifier}"}
+        ]
+      }
+    }
+  end
+
+  defp add_user_message_message(prompt) do
+    %{
+      "jsonrpc" => "2.0",
+      "id" => @jsonrpc_add_user_message_id,
+      "method" => "droid.add_user_message",
+      "params" => %{
+        "text" => prompt,
+        "userMessageSource" => "cli_exec"
+      }
+    }
+  end
+
+  defp close_session_message do
+    %{
+      "jsonrpc" => "2.0",
+      "id" => @jsonrpc_close_session_id,
+      "method" => "droid.close_session",
+      "params" => %{"reason" => "other"}
+    }
+  end
+
+  defp send_jsonrpc_response(port, id, result) do
+    send_jsonrpc_message(port, %{"jsonrpc" => "2.0", "id" => id, "result" => result})
+  end
+
+  defp send_jsonrpc_message(port, message) when is_port(port) and is_map(message) do
+    line = Jason.encode!(message) <> "\n"
+
+    if Port.command(port, line) do
+      :ok
+    else
+      {:error, :droid_jsonrpc_port_closed}
+    end
+  rescue
+    ArgumentError -> {:error, :droid_jsonrpc_port_closed}
+  end
+
+  defp ask_user_response(params) when is_map(params) do
+    %{
+      "cancelled" => false,
+      "answers" => ask_user_answers(params)
+    }
+  end
+
+  defp ask_user_answers(%{"questions" => questions}) when is_list(questions) do
+    Enum.map(questions, fn question ->
+      %{
+        "index" => question_index(question),
+        "question" => question_text(question),
+        "answer" => @non_interactive_ask_user_answer
+      }
+    end)
+  end
+
+  defp ask_user_answers(%{"question" => question}) when is_binary(question) do
+    [
+      %{
+        "index" => 1,
+        "question" => question,
+        "answer" => @non_interactive_ask_user_answer
+      }
+    ]
+  end
+
+  defp ask_user_answers(%{"prompt" => prompt}) when is_binary(prompt) do
+    [
+      %{
+        "index" => 1,
+        "question" => prompt,
+        "answer" => @non_interactive_ask_user_answer
+      }
+    ]
+  end
+
+  defp ask_user_answers(_params) do
+    [
+      %{
+        "index" => 1,
+        "question" => "Operator input requested",
+        "answer" => @non_interactive_ask_user_answer
+      }
+    ]
+  end
+
+  defp question_index(%{"index" => index}) when is_integer(index), do: index
+  defp question_index(_question), do: 1
+
+  defp question_text(%{"question" => question}) when is_binary(question), do: question
+  defp question_text(%{"prompt" => prompt}) when is_binary(prompt), do: prompt
+  defp question_text(_question), do: "Operator input requested"
+
+  defp jsonrpc_session_id(result) when is_map(result) do
+    first_string(result, ["sessionId", "session_id", "id"])
+  end
+
+  defp jsonrpc_session_id(_result), do: nil
+
+  defp maybe_put_jsonrpc_session_id(state, nil), do: state
+  defp maybe_put_jsonrpc_session_id(state, session_id), do: %{state | session_id: session_id}
+
+  defp maybe_append_jsonrpc_text(state, "assistant_text_delta", %{"textDelta" => text_delta})
+       when is_binary(text_delta) do
+    %{state | text_chunks: state.text_chunks ++ [text_delta]}
+  end
+
+  defp maybe_append_jsonrpc_text(state, _type, _notification), do: state
+
+  defp maybe_put_jsonrpc_structured_output(state, "structured_output", %{"structuredOutput" => output})
+       when is_map(output) do
+    %{state | structured_output: output}
+  end
+
+  defp maybe_put_jsonrpc_structured_output(state, _type, _notification), do: state
+
+  defp maybe_put_jsonrpc_usage(state, "agent_turn_completed", notification) do
+    usage =
+      Map.get(notification, "tokenUsage") ||
+        Map.get(notification, "cumulativeTokenUsage") ||
+        state.usage
+
+    if is_map(usage), do: %{state | usage: usage}, else: state
+  end
+
+  defp maybe_put_jsonrpc_usage(state, "session_token_usage_changed", notification) do
+    usage =
+      Map.get(notification, "tokenUsage") ||
+        Map.get(notification, "inclusiveTokenUsage") ||
+        state.usage
+
+    if is_map(usage), do: %{state | usage: usage}, else: state
+  end
+
+  defp maybe_put_jsonrpc_usage(state, _type, _notification), do: state
+
+  defp jsonrpc_turn_completed?("agent_turn_completed"), do: true
+  defp jsonrpc_turn_completed?(_type), do: false
+
+  defp jsonrpc_completed_payload(state) do
+    summary = jsonrpc_summary(state)
+
+    %{
+      "session_id" => state.session_id,
+      "model_id" => state.model_id,
+      "status" => "completed",
+      "summary" => summary,
+      "usage" => state.usage,
+      "result" => jsonrpc_result(state, summary)
+    }
+  end
+
+  defp jsonrpc_result(%{structured_output: structured_output}, _summary)
+       when is_map(structured_output) and map_size(structured_output) > 0 do
+    structured_output
+  end
+
+  defp jsonrpc_result(_state, summary), do: %{"summary" => summary}
+
+  defp jsonrpc_summary(%{text_chunks: text_chunks, structured_output: structured_output}) do
+    text_summary =
+      text_chunks
+      |> Enum.join("")
+      |> String.trim()
+
+    cond do
+      text_summary != "" ->
+        text_summary
+
+      is_map(structured_output) ->
+        first_string(structured_output, ["summary", "message", "text", "output"]) || "Droid phase completed"
+
+      true ->
+        "Droid phase completed"
+    end
+  end
+
+  defp planning_spec_model(%{spec_model: spec_model, model: model}) when is_binary(spec_model) do
+    case String.trim(spec_model) do
+      "" -> model
+      trimmed -> trimmed
+    end
+  end
+
+  defp planning_spec_model(%{model: model}), do: model
+  defp planning_spec_model(_settings), do: nil
+
+  defp planning_state?("Planning"), do: true
+  defp planning_state?(_state), do: false
+
+  defp issue_state(%{state: state}) when is_binary(state), do: state
+  defp issue_state(%{"state" => state}) when is_binary(state), do: state
+  defp issue_state(_issue), do: nil
+
+  defp issue_title(%{title: title}) when is_binary(title), do: title
+  defp issue_title(%{"title" => title}) when is_binary(title), do: title
+  defp issue_title(_issue), do: "Planning"
 
   defp append_prompt(argv, :redacted_prompt), do: argv ++ ["[prompt redacted]"]
   defp append_prompt(argv, prompt) when is_binary(prompt), do: argv ++ [prompt]
@@ -508,7 +1018,7 @@ defmodule SymphonyElixir.Runtime.Droid do
       "    echo 'Droid executable not found on PATH' >&2",
       "    exit 127",
       "  fi",
-      "  #{droid_command} &",
+      "  #{droid_command} <&0 &",
       "  droid_pid=$!",
       "  printf '%s\\n%s\\n' \"$droid_pid\" #{shell_escape(session_id)} > \"$droid_pid_file\"",
       "  wait \"$droid_pid\"",
