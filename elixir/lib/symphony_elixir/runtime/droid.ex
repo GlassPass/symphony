@@ -13,6 +13,9 @@ defmodule SymphonyElixir.Runtime.Droid do
   @jsonrpc_initialize_id "symphony-droid-init"
   @jsonrpc_add_user_message_id "symphony-droid-add-user-message"
   @jsonrpc_close_session_id "symphony-droid-close-session"
+  # Factory stream envelope constants observed from live droid v0.151.0.
+  @factory_api_version "1.0.0"
+  @factory_protocol_version "1.86.0"
   @planning_spec_reasoning_effort "high"
   @non_interactive_ask_user_answer "This is a non-interactive Planning run. Use your best judgment and record unresolved decisions under the Questions section."
   @permission_never_comment "Symphony is running unattended with approval_policy: never, so this permission request was denied."
@@ -740,11 +743,10 @@ defmodule SymphonyElixir.Runtime.Droid do
   defp initialize_session_message(settings, workspace, issue) do
     issue_identifier = issue_identifier(issue)
 
-    %{
-      "jsonrpc" => "2.0",
-      "id" => @jsonrpc_initialize_id,
-      "method" => "droid.initialize_session",
-      "params" => %{
+    jsonrpc_request_frame(
+      @jsonrpc_initialize_id,
+      "droid.initialize_session",
+      %{
         "machineId" => "symphony-orchestrator",
         "cwd" => workspace,
         "modelId" => settings.model,
@@ -758,32 +760,51 @@ defmodule SymphonyElixir.Runtime.Droid do
           %{"name" => "issue:#{issue_identifier}"}
         ]
       }
-    }
+    )
   end
 
   defp add_user_message_message(prompt) do
-    %{
-      "jsonrpc" => "2.0",
-      "id" => @jsonrpc_add_user_message_id,
-      "method" => "droid.add_user_message",
-      "params" => %{
+    jsonrpc_request_frame(
+      @jsonrpc_add_user_message_id,
+      "droid.add_user_message",
+      %{
         "text" => prompt,
         "userMessageSource" => "cli_exec"
       }
-    }
+    )
   end
 
   defp close_session_message do
-    %{
-      "jsonrpc" => "2.0",
-      "id" => @jsonrpc_close_session_id,
-      "method" => "droid.close_session",
-      "params" => %{"reason" => "other"}
-    }
+    jsonrpc_request_frame(@jsonrpc_close_session_id, "droid.close_session", %{"reason" => "other"})
   end
 
   defp send_jsonrpc_response(port, id, result) do
-    send_jsonrpc_message(port, %{"jsonrpc" => "2.0", "id" => id, "result" => result})
+    send_jsonrpc_message(port, jsonrpc_response_frame(id, result))
+  end
+
+  defp jsonrpc_request_frame(id, method, params) do
+    wrap_jsonrpc_envelope("request", %{
+      "jsonrpc" => "2.0",
+      "id" => id,
+      "method" => method,
+      "params" => params
+    })
+  end
+
+  defp jsonrpc_response_frame(id, result) do
+    wrap_jsonrpc_envelope("response", %{
+      "jsonrpc" => "2.0",
+      "id" => id,
+      "result" => result
+    })
+  end
+
+  defp wrap_jsonrpc_envelope(type, frame) do
+    Map.merge(frame, %{
+      "type" => type,
+      "factoryApiVersion" => @factory_api_version,
+      "factoryProtocolVersion" => @factory_protocol_version
+    })
   end
 
   defp send_jsonrpc_message(port, message) when is_port(port) and is_map(message) do

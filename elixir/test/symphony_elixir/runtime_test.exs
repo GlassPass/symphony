@@ -318,8 +318,37 @@ defmodule SymphonyElixir.RuntimeTest do
       saw_permission=0
       saw_ask=0
 
+      reject_bare_frame() {
+        line="$1"
+
+        case "$line" in
+          *'"type":"request"'*|*'"type":"response"'*) ;;
+          *)
+            printf '%s\\n' '{"jsonrpc":"2.0","id":"envelope-guard","error":{"code":-32600,"message":"missing Factory stream envelope type"}}'
+            exit 17
+            ;;
+        esac
+
+        case "$line" in
+          *'"factoryApiVersion":"1.0.0"'*) ;;
+          *)
+            printf '%s\\n' '{"jsonrpc":"2.0","id":"envelope-guard","error":{"code":-32600,"message":"missing Factory API version"}}'
+            exit 17
+            ;;
+        esac
+
+        case "$line" in
+          *'"factoryProtocolVersion":"1.86.0"'*) ;;
+          *)
+            printf '%s\\n' '{"jsonrpc":"2.0","id":"envelope-guard","error":{"code":-32600,"message":"missing Factory protocol version"}}'
+            exit 17
+            ;;
+        esac
+      }
+
       while IFS= read -r line; do
         printf 'STDIN:%s\\n' "$line" >> "#{droid_trace_file}"
+        reject_bare_frame "$line"
 
         case "$line" in
           *droid.initialize_session*)
@@ -423,6 +452,24 @@ defmodule SymphonyElixir.RuntimeTest do
       permission_frame = Enum.find(frames, &(&1["id"] == "permission-1"))
       ask_user_frame = Enum.find(frames, &(&1["id"] == "ask-1"))
       close_frame = Enum.find(frames, &(&1["method"] == "droid.close_session"))
+
+      Enum.each([init_frame, add_user_frame, close_frame], fn frame ->
+        assert %{
+                 "jsonrpc" => "2.0",
+                 "type" => "request",
+                 "factoryApiVersion" => "1.0.0",
+                 "factoryProtocolVersion" => "1.86.0"
+               } = frame
+      end)
+
+      Enum.each([permission_frame, ask_user_frame], fn frame ->
+        assert %{
+                 "jsonrpc" => "2.0",
+                 "type" => "response",
+                 "factoryApiVersion" => "1.0.0",
+                 "factoryProtocolVersion" => "1.86.0"
+               } = frame
+      end)
 
       assert %{
                "params" => %{
