@@ -628,6 +628,113 @@ defmodule SymphonyElixir.RuntimeTest do
     end
   end
 
+  test "droid planning terminal ExitSpecMode waits for clean close_session exit" do
+    test_root =
+      Path.join(
+        System.tmp_dir!(),
+        "symphony-elixir-runtime-droid-planning-terminal-close-#{System.unique_integer([:positive])}"
+      )
+
+    previous_path = System.get_env("PATH")
+    on_exit(fn -> restore_env("PATH", previous_path) end)
+
+    try do
+      workspace_root = Path.join(test_root, "workspaces")
+      workspace = Path.join(workspace_root, "MT-DROID-TERMINAL-CLOSE")
+      droid_binary = Path.join(test_root, "droid")
+      droid_trace_file = Path.join(test_root, "droid-planning-terminal-close.trace")
+      default_model = "custom:CLIProxyAPI-Codex-GPT-5.5-0"
+      spec_model = "custom:CLIProxyAPI-Claude-Opus-4.8-0"
+
+      File.mkdir_p!(workspace)
+      System.put_env("PATH", test_root <> ":" <> (previous_path || ""))
+
+      File.write!(droid_binary, """
+      #!/usr/bin/env bash
+      printf 'ARGV:%s\\n' "$*" >> "#{droid_trace_file}"
+      trap 'printf "TERM_BEFORE_CLEAN_EXIT\\n" >> "#{droid_trace_file}"; exit 137' TERM
+
+      while IFS= read -r line; do
+        printf 'STDIN:%s\\n' "$line" >> "#{droid_trace_file}"
+
+        case "$line" in
+          *droid.initialize_session*)
+            printf '%s\\n' '{"jsonrpc":"2.0","id":"symphony-droid-init","result":{"sessionId":"droid-terminal-close-session","session":{"messages":[]},"settings":{}}}'
+            ;;
+          *droid.add_user_message*)
+            printf '%s\\n' '{"jsonrpc":"2.0","id":"symphony-droid-add-user-message","result":{"queued":true}}'
+            printf '%s\\n' '{"jsonrpc":"2.0","method":"droid.request_permission","id":"permission-exitspecmode","params":{"toolUses":[{"toolUse":{"type":"tool_use","id":"tool-exitspecmode","name":"ExitSpecMode","input":{"title":"Terminal close spec","plan":"## Understanding\\nWait for the child to exit cleanly after close_session."}}}],"options":[{"id":"proceed_once","label":"Approve plan"},{"id":"cancel","label":"Request changes"}]}}'
+            ;;
+          *permission-exitspecmode*)
+            printf 'EXITSPECMODE_APPROVED\\n' >> "#{droid_trace_file}"
+            ;;
+          *droid.close_session*)
+            printf 'CLOSE_SESSION_SEEN\\n' >> "#{droid_trace_file}"
+            printf '%s\\n' '{"jsonrpc":"2.0","id":"symphony-droid-close-session","result":{"success":true}}'
+            sleep 0.6
+            printf 'EXIT_AFTER_CLOSE\\n' >> "#{droid_trace_file}"
+            exit 0
+            ;;
+        esac
+      done
+      """)
+
+      File.chmod!(droid_binary, 0o755)
+
+      write_workflow_file!(Workflow.workflow_file_path(),
+        runtime_adapter: "droid",
+        workspace_root: workspace_root,
+        droid_command: "droid",
+        droid_model: default_model,
+        droid_spec_model: spec_model,
+        droid_turn_timeout_ms: 5_000,
+        droid_read_timeout_ms: 20,
+        droid_stall_timeout_ms: 100
+      )
+
+      issue = %Issue{
+        id: "issue-runtime-droid-planning-terminal-close",
+        identifier: "MT-DROID-TERMINAL-CLOSE",
+        title: "Runtime Droid planning terminal close",
+        description: "Use Droid planning adapter",
+        state: "Planning",
+        assigned_to_worker: true
+      }
+
+      assert {:ok, session} = Runtime.start_session(workspace)
+
+      assert {:ok, result} =
+               Runtime.run_turn(session, "plan and close cleanly", issue, on_message: fn update -> send(self(), {:droid_update, update}) end)
+
+      assert result.exit_code == 0
+      assert result.planning_spec_complete == true
+
+      trace = File.read!(droid_trace_file)
+      close_index = trace |> String.split("\n", trim: true) |> Enum.find_index(&(&1 == "CLOSE_SESSION_SEEN"))
+      exit_index = trace |> String.split("\n", trim: true) |> Enum.find_index(&(&1 == "EXIT_AFTER_CLOSE"))
+
+      assert is_integer(close_index)
+      assert is_integer(exit_index)
+      assert close_index < exit_index
+      refute trace =~ "TERM_BEFORE_CLEAN_EXIT"
+
+      assert_received {:droid_update,
+                       %{
+                         event: :turn_completed,
+                         status: "completed",
+                         structured_output: %{
+                           "plan" => "## Understanding\nWait for the child to exit cleanly after close_session.",
+                           "summary" => "Terminal close spec",
+                           "title" => "Terminal close spec"
+                         }
+                       }}
+
+      refute_received {:droid_update, %{event: :turn_failed, reason: {:droid_exit_status, 137}}}
+    after
+      File.rm_rf(test_root)
+    end
+  end
+
   test "droid planning idle guard closes jsonrpc session after denied permission without completion" do
     test_root =
       Path.join(
@@ -841,6 +948,209 @@ defmodule SymphonyElixir.RuntimeTest do
       refute trace =~ "stream-jsonrpc"
       refute trace =~ "--spec-model"
       refute trace =~ "--use-spec"
+    after
+      File.rm_rf(test_root)
+    end
+  end
+
+  test "agent runner stops after terminal Planning spec completion without state refresh" do
+    test_root =
+      Path.join(
+        System.tmp_dir!(),
+        "symphony-elixir-agent-runner-planning-terminal-stop-#{System.unique_integer([:positive])}"
+      )
+
+    previous_path = System.get_env("PATH")
+    on_exit(fn -> restore_env("PATH", previous_path) end)
+
+    try do
+      workspace_root = Path.join(test_root, "workspaces")
+      droid_binary = Path.join(test_root, "droid")
+      trace_file = Path.join(test_root, "droid-agent-runner-terminal.trace")
+      default_model = "custom:CLIProxyAPI-Codex-GPT-5.5-0"
+      spec_model = "custom:CLIProxyAPI-Claude-Opus-4.8-0"
+
+      File.mkdir_p!(workspace_root)
+      System.put_env("PATH", test_root <> ":" <> (previous_path || ""))
+
+      File.write!(droid_binary, """
+      #!/usr/bin/env bash
+      printf 'RUN:%s\\n' "$$" >> "#{trace_file}"
+
+      while IFS= read -r line; do
+        printf 'STDIN:%s\\n' "$line" >> "#{trace_file}"
+
+        case "$line" in
+          *droid.initialize_session*)
+            printf '%s\\n' '{"jsonrpc":"2.0","id":"symphony-droid-init","result":{"sessionId":"droid-agent-runner-terminal-session","session":{"messages":[]},"settings":{}}}'
+            ;;
+          *droid.add_user_message*)
+            printf '%s\\n' '{"jsonrpc":"2.0","id":"symphony-droid-add-user-message","result":{"queued":true}}'
+            printf '%s\\n' '{"jsonrpc":"2.0","method":"droid.request_permission","id":"permission-exitspecmode","params":{"toolUses":[{"toolUse":{"type":"tool_use","id":"tool-exitspecmode","name":"ExitSpecMode","input":{"title":"Terminal runner spec","plan":"## Understanding\\nTerminal Planning completions stop the runner loop."}}}],"options":[{"id":"proceed_once","label":"Approve plan"},{"id":"cancel","label":"Request changes"}]}}'
+            ;;
+          *droid.close_session*)
+            printf '%s\\n' '{"jsonrpc":"2.0","id":"symphony-droid-close-session","result":{"success":true}}'
+            exit 0
+            ;;
+        esac
+      done
+      """)
+
+      File.chmod!(droid_binary, 0o755)
+
+      write_workflow_file!(Workflow.workflow_file_path(),
+        runtime_adapter: "droid",
+        workspace_root: workspace_root,
+        tracker_active_states: ["Planning", "In Progress"],
+        droid_command: "droid",
+        droid_model: default_model,
+        droid_spec_model: spec_model,
+        droid_turn_timeout_ms: 5_000,
+        droid_read_timeout_ms: 20,
+        droid_stall_timeout_ms: 100,
+        max_turns: 3
+      )
+
+      parent = self()
+
+      state_fetcher = fn [_issue_id] ->
+        send(parent, :state_fetch_was_consulted_after_terminal_completion)
+
+        {:ok,
+         [
+           %Issue{
+             id: "issue-agent-runner-terminal",
+             identifier: "MT-DROID-RUNNER-TERMINAL",
+             title: "Terminal runner stop",
+             description: "Still active in Linear until after_run runs",
+             state: "Planning",
+             assigned_to_worker: true
+           }
+         ]}
+      end
+
+      issue = %Issue{
+        id: "issue-agent-runner-terminal",
+        identifier: "MT-DROID-RUNNER-TERMINAL",
+        title: "Terminal runner stop",
+        description: "Still active in Linear until after_run runs",
+        state: "Planning",
+        assigned_to_worker: true
+      }
+
+      assert :ok = AgentRunner.run(issue, nil, issue_state_fetcher: state_fetcher)
+      refute_receive :state_fetch_was_consulted_after_terminal_completion, 200
+
+      trace = File.read!(trace_file)
+      assert length(Regex.scan(~r/^RUN:/m, trace)) == 1
+      assert length(Regex.scan(~r/droid\.add_user_message/, trace)) == 1
+    after
+      File.rm_rf(test_root)
+    end
+  end
+
+  test "agent runner still continues after non-terminal active Planning turn" do
+    test_root =
+      Path.join(
+        System.tmp_dir!(),
+        "symphony-elixir-agent-runner-planning-nonterminal-#{System.unique_integer([:positive])}"
+      )
+
+    previous_path = System.get_env("PATH")
+    on_exit(fn -> restore_env("PATH", previous_path) end)
+
+    try do
+      workspace_root = Path.join(test_root, "workspaces")
+      droid_binary = Path.join(test_root, "droid")
+      trace_file = Path.join(test_root, "droid-agent-runner-nonterminal.trace")
+      default_model = "custom:CLIProxyAPI-Codex-GPT-5.5-0"
+      spec_model = "custom:CLIProxyAPI-Claude-Opus-4.8-0"
+
+      File.mkdir_p!(workspace_root)
+      System.put_env("PATH", test_root <> ":" <> (previous_path || ""))
+
+      File.write!(droid_binary, """
+      #!/usr/bin/env bash
+      printf 'RUN:%s\\n' "$$" >> "#{trace_file}"
+
+      while IFS= read -r line; do
+        printf 'STDIN:%s\\n' "$line" >> "#{trace_file}"
+
+        case "$line" in
+          *droid.initialize_session*)
+            printf '%s\\n' '{"jsonrpc":"2.0","id":"symphony-droid-init","result":{"sessionId":"droid-agent-runner-nonterminal-session","session":{"messages":[]},"settings":{}}}'
+            ;;
+          *droid.add_user_message*)
+            printf '%s\\n' '{"jsonrpc":"2.0","id":"symphony-droid-add-user-message","result":{"queued":true}}'
+            printf '%s\\n' '{"jsonrpc":"2.0","method":"droid.session_notification","params":{"sessionId":"droid-agent-runner-nonterminal-session","notification":{"type":"assistant_text_delta","messageId":"msg-1","blockIndex":0,"textDelta":"Planning turn completed normally"}}}'
+            printf '%s\\n' '{"jsonrpc":"2.0","method":"droid.session_notification","params":{"sessionId":"droid-agent-runner-nonterminal-session","notification":{"type":"agent_turn_completed","tokenUsage":{"inputTokens":1,"outputTokens":1}}}}'
+            ;;
+          *droid.close_session*)
+            printf '%s\\n' '{"jsonrpc":"2.0","id":"symphony-droid-close-session","result":{"success":true}}'
+            exit 0
+            ;;
+        esac
+      done
+      """)
+
+      File.chmod!(droid_binary, 0o755)
+
+      write_workflow_file!(Workflow.workflow_file_path(),
+        runtime_adapter: "droid",
+        workspace_root: workspace_root,
+        tracker_active_states: ["Planning", "In Progress"],
+        droid_command: "droid",
+        droid_model: default_model,
+        droid_spec_model: spec_model,
+        droid_turn_timeout_ms: 5_000,
+        droid_read_timeout_ms: 20,
+        droid_stall_timeout_ms: 100,
+        max_turns: 3
+      )
+
+      parent = self()
+
+      state_fetcher = fn [_issue_id] ->
+        attempt = Process.get(:agent_runner_nonterminal_fetch_count, 0) + 1
+        Process.put(:agent_runner_nonterminal_fetch_count, attempt)
+        send(parent, {:state_fetch_after_nonterminal_turn, attempt})
+
+        state =
+          if attempt == 1 do
+            "Planning"
+          else
+            "Done"
+          end
+
+        {:ok,
+         [
+           %Issue{
+             id: "issue-agent-runner-nonterminal",
+             identifier: "MT-DROID-RUNNER-NONTERMINAL",
+             title: "Non-terminal runner continuation",
+             description: "Planning remains active after a normal turn",
+             state: state,
+             assigned_to_worker: true
+           }
+         ]}
+      end
+
+      issue = %Issue{
+        id: "issue-agent-runner-nonterminal",
+        identifier: "MT-DROID-RUNNER-NONTERMINAL",
+        title: "Non-terminal runner continuation",
+        description: "Planning remains active after a normal turn",
+        state: "Planning",
+        assigned_to_worker: true
+      }
+
+      assert :ok = AgentRunner.run(issue, nil, issue_state_fetcher: state_fetcher)
+      assert_receive {:state_fetch_after_nonterminal_turn, 1}
+      assert_receive {:state_fetch_after_nonterminal_turn, 2}
+
+      trace = File.read!(trace_file)
+      assert length(Regex.scan(~r/^RUN:/m, trace)) == 2
+      assert length(Regex.scan(~r/droid\.add_user_message/, trace)) == 2
     after
       File.rm_rf(test_root)
     end

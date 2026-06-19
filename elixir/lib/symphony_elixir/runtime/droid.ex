@@ -259,7 +259,7 @@ defmodule SymphonyElixir.Runtime.Droid do
               await_jsonrpc_completion(port, settings, started_at_ms, metadata, on_message, cleanup_context, state)
 
             {:terminal, state} ->
-              complete_jsonrpc_terminal_planning_turn(port, started_at_ms, metadata, on_message, cleanup_context, state)
+              complete_jsonrpc_terminal_planning_turn(port, settings, started_at_ms, metadata, on_message, cleanup_context, state)
 
             {:error, reason, state} ->
               stop_port(port, cleanup_context)
@@ -370,6 +370,42 @@ defmodule SymphonyElixir.Runtime.Droid do
         stop_port(port, cleanup_context)
     end
   end
+
+  defp await_jsonrpc_terminal_close(port, cleanup_context, remaining_ms) when remaining_ms <= 0 do
+    stop_port(port, cleanup_context)
+    {:error, :droid_jsonrpc_terminal_close_timeout}
+  end
+
+  defp await_jsonrpc_terminal_close(port, cleanup_context, remaining_ms) do
+    started_ms = System.monotonic_time(:millisecond)
+
+    receive do
+      {^port, {:exit_status, 0}} ->
+        {:ok, 0}
+
+      {^port, {:exit_status, status}} ->
+        {:error, {:droid_exit_status, status}}
+
+      {^port, {:data, _chunk}} ->
+        elapsed_ms = System.monotonic_time(:millisecond) - started_ms
+        await_jsonrpc_terminal_close(port, cleanup_context, remaining_ms - elapsed_ms)
+    after
+      remaining_ms ->
+        stop_port(port, cleanup_context)
+        {:error, :droid_jsonrpc_terminal_close_timeout}
+    end
+  end
+
+  defp jsonrpc_terminal_close_grace_ms(settings) do
+    settings.read_timeout_ms
+    |> positive_integer_or(5_000)
+    |> max(5_000)
+    |> min(30_000)
+  end
+
+  defp terminal_close_exit_code({:ok, exit_code}), do: exit_code
+  defp terminal_close_exit_code({:error, {:droid_exit_status, exit_code}}), do: exit_code
+  defp terminal_close_exit_code({:error, _reason}), do: nil
 
   defp handle_jsonrpc_line(port, line, metadata, on_message, state) do
     case Jason.decode(to_string(line)) do
@@ -539,7 +575,7 @@ defmodule SymphonyElixir.Runtime.Droid do
     end
   end
 
-  defp complete_jsonrpc_terminal_planning_turn(port, started_at_ms, metadata, on_message, cleanup_context, state) do
+  defp complete_jsonrpc_terminal_planning_turn(port, settings, started_at_ms, metadata, on_message, cleanup_context, state) do
     duration_ms = System.monotonic_time(:millisecond) - started_at_ms
     state = ensure_jsonrpc_close_sent(port, state)
     payload = jsonrpc_completed_payload(%{state | completed?: true})
@@ -550,59 +586,79 @@ defmodule SymphonyElixir.Runtime.Droid do
 
     execution_identity = parse_execution_identity(raw_output)
     branch = parse_branch(raw_output)
+    close_result = await_jsonrpc_terminal_close(port, cleanup_context, jsonrpc_terminal_close_grace_ms(settings))
 
     metadata =
       raw_output
       |> output_metadata(duration_ms, metadata)
-      |> Map.put(:exit_code, 0)
+      |> Map.put(:exit_code, terminal_close_exit_code(close_result))
       |> Map.put(:session_id, state.session_id || metadata.session_id)
       |> Map.put(:model_id, state.model_id)
       |> maybe_put(:execution_identity, execution_identity)
       |> maybe_put(:branch, branch)
 
-    write_result = write_planning_phase_result(metadata, result)
-    await_jsonrpc_guard_close(port, cleanup_context, 250)
+    case close_result do
+      {:ok, close_exit_code} ->
+        case write_planning_phase_result(metadata, result) do
+          :ok ->
+            emit_message(on_message, :turn_completed, metadata, %{
+              payload: payload,
+              raw: raw_output,
+              usage: state.usage,
+              summary: summary,
+              structured_output: result,
+              status: status,
+              planning_spec_complete: true
+            })
 
-    case write_result do
-      :ok ->
-        emit_message(on_message, :turn_completed, metadata, %{
-          payload: payload,
-          raw: raw_output,
-          usage: state.usage,
-          summary: summary,
-          structured_output: result,
-          status: status
-        })
+            {:ok,
+             %{
+               result: result,
+               summary: summary,
+               status: status,
+               session_id: metadata.session_id,
+               model_id: state.model_id,
+               usage: state.usage,
+               log_path: metadata.log_path,
+               exit_code: close_exit_code,
+               duration_ms: duration_ms,
+               execution_identity: execution_identity,
+               branch: branch,
+               planning_spec_complete: true
+             }}
 
-        {:ok,
-         %{
-           result: result,
-           summary: summary,
-           status: status,
-           session_id: metadata.session_id,
-           model_id: state.model_id,
-           usage: state.usage,
-           log_path: metadata.log_path,
-           exit_code: 0,
-           duration_ms: duration_ms,
-           execution_identity: execution_identity,
-           branch: branch
-         }}
+          {:error, reason} ->
+            fail_jsonrpc_terminal_planning_turn(
+              on_message,
+              metadata,
+              raw_output,
+              {:planning_phase_result_write_failed, reason},
+              "failed to write planning phase-result.json"
+            )
+        end
 
       {:error, reason} ->
-        failure_reason = {:planning_phase_result_write_failed, reason}
-
-        emit_message(on_message, :turn_failed, metadata, %{
-          reason: failure_reason,
-          raw: raw_output,
-          payload: %{
-            "error" => %{"message" => "failed to write planning phase-result.json"},
-            "raw" => raw_output
-          }
-        })
-
-        {:error, failure_reason}
+        fail_jsonrpc_terminal_planning_turn(
+          on_message,
+          metadata,
+          raw_output,
+          reason,
+          "droid JSON-RPC terminal close failed"
+        )
     end
+  end
+
+  defp fail_jsonrpc_terminal_planning_turn(on_message, metadata, raw_output, reason, message) do
+    emit_message(on_message, :turn_failed, metadata, %{
+      reason: reason,
+      raw: raw_output,
+      payload: %{
+        "error" => %{"message" => message},
+        "raw" => raw_output
+      }
+    })
+
+    {:error, reason}
   end
 
   defp write_planning_phase_result(%{workspace_path: workspace, worker_host: worker_host}, result)
