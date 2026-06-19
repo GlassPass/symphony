@@ -258,6 +258,9 @@ defmodule SymphonyElixir.Runtime.Droid do
             {:ok, state} ->
               await_jsonrpc_completion(port, settings, started_at_ms, metadata, on_message, cleanup_context, state)
 
+            {:terminal, state} ->
+              complete_jsonrpc_terminal_planning_turn(port, started_at_ms, metadata, on_message, cleanup_context, state)
+
             {:error, reason, state} ->
               stop_port(port, cleanup_context)
               emit_message(on_message, :turn_failed, metadata, %{reason: reason, raw: state.output})
@@ -410,7 +413,11 @@ defmodule SymphonyElixir.Runtime.Droid do
             mark_jsonrpc_progress(state)
           end
 
-        {:ok, state}
+        if decision.reason == :exit_spec_mode_approved do
+          {:terminal, state}
+        else
+          {:ok, state}
+        end
 
       {:ok, %{"method" => "droid.session_notification"} = payload} ->
         state = handle_jsonrpc_notification(port, payload, state)
@@ -530,6 +537,149 @@ defmodule SymphonyElixir.Runtime.Droid do
            branch: branch
          }}
     end
+  end
+
+  defp complete_jsonrpc_terminal_planning_turn(port, started_at_ms, metadata, on_message, cleanup_context, state) do
+    duration_ms = System.monotonic_time(:millisecond) - started_at_ms
+    state = ensure_jsonrpc_close_sent(port, state)
+    payload = jsonrpc_completed_payload(%{state | completed?: true})
+    result = Map.fetch!(payload, "result")
+    summary = Map.fetch!(payload, "summary")
+    status = Map.fetch!(payload, "status")
+    raw_output = state.output <> state.pending_line
+
+    execution_identity = parse_execution_identity(raw_output)
+    branch = parse_branch(raw_output)
+
+    metadata =
+      raw_output
+      |> output_metadata(duration_ms, metadata)
+      |> Map.put(:exit_code, 0)
+      |> Map.put(:session_id, state.session_id || metadata.session_id)
+      |> Map.put(:model_id, state.model_id)
+      |> maybe_put(:execution_identity, execution_identity)
+      |> maybe_put(:branch, branch)
+
+    write_result = write_planning_phase_result(metadata, result)
+    await_jsonrpc_guard_close(port, cleanup_context, 250)
+
+    case write_result do
+      :ok ->
+        emit_message(on_message, :turn_completed, metadata, %{
+          payload: payload,
+          raw: raw_output,
+          usage: state.usage,
+          summary: summary,
+          structured_output: result,
+          status: status
+        })
+
+        {:ok,
+         %{
+           result: result,
+           summary: summary,
+           status: status,
+           session_id: metadata.session_id,
+           model_id: state.model_id,
+           usage: state.usage,
+           log_path: metadata.log_path,
+           exit_code: 0,
+           duration_ms: duration_ms,
+           execution_identity: execution_identity,
+           branch: branch
+         }}
+
+      {:error, reason} ->
+        failure_reason = {:planning_phase_result_write_failed, reason}
+
+        emit_message(on_message, :turn_failed, metadata, %{
+          reason: failure_reason,
+          raw: raw_output,
+          payload: %{
+            "error" => %{"message" => "failed to write planning phase-result.json"},
+            "raw" => raw_output
+          }
+        })
+
+        {:error, failure_reason}
+    end
+  end
+
+  defp write_planning_phase_result(%{workspace_path: workspace, worker_host: worker_host}, result)
+       when is_binary(workspace) and is_map(result) do
+    phase_result = planning_phase_result_payload(result)
+    encoded = Jason.encode!(phase_result)
+
+    case worker_host do
+      worker_host when is_binary(worker_host) and worker_host != "" ->
+        write_remote_phase_result(worker_host, workspace, encoded)
+
+      _ ->
+        write_local_phase_result(workspace, encoded)
+    end
+  end
+
+  defp write_planning_phase_result(_metadata, _result), do: {:error, :invalid_planning_phase_result}
+
+  defp planning_phase_result_payload(result) when is_map(result) do
+    title = first_string(result, ["title"])
+    summary = first_string(result, ["summary", "title"]) || "Planning spec approved"
+    plan = first_string(result, ["plan", "workpad"]) || summary
+
+    %{
+      "phase" => "planning",
+      "outcome" => "complete",
+      "summary" => summary,
+      "plan" => plan,
+      "workpad" => plan
+    }
+    |> maybe_put("title", title)
+  end
+
+  defp write_local_phase_result(workspace, encoded) do
+    phase_result_path = planning_phase_result_path(workspace)
+    tmp_path = phase_result_tmp_path(phase_result_path)
+
+    with :ok <- File.mkdir_p(Path.dirname(phase_result_path)),
+         :ok <- File.write(tmp_path, encoded),
+         :ok <- File.rename(tmp_path, phase_result_path) do
+      :ok
+    else
+      {:error, reason} ->
+        File.rm(tmp_path)
+        {:error, reason}
+    end
+  end
+
+  defp write_remote_phase_result(worker_host, workspace, encoded) do
+    phase_result_path = planning_phase_result_path(workspace)
+    tmp_path = phase_result_tmp_path(phase_result_path)
+    command = remote_phase_result_write_script(phase_result_path, tmp_path, encoded)
+
+    case SSH.run(worker_host, command, stderr_to_stdout: true) do
+      {:ok, {_output, 0}} -> :ok
+      {:ok, {output, status}} -> {:error, {:ssh_exit_status, status, String.slice(output, 0, 1_000)}}
+      {:error, reason} -> {:error, reason}
+    end
+  end
+
+  defp remote_phase_result_write_script(phase_result_path, tmp_path, encoded) do
+    [
+      "mkdir -p #{shell_escape(Path.dirname(phase_result_path))}",
+      "tmp=#{shell_escape(tmp_path)}",
+      "dest=#{shell_escape(phase_result_path)}",
+      "printf '%s' #{shell_escape(encoded)} > \"$tmp\"",
+      "mv \"$tmp\" \"$dest\""
+    ]
+    |> Enum.join("\n")
+  end
+
+  defp planning_phase_result_path(workspace) do
+    Path.join([workspace, ".symphony", "phase-result.json"])
+  end
+
+  defp phase_result_tmp_path(phase_result_path) do
+    phase_result_path <> ".tmp-#{System.unique_integer([:positive])}"
   end
 
   defp validate_workspace_cwd(workspace, nil) when is_binary(workspace) do

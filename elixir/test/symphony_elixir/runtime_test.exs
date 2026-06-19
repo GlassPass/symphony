@@ -298,18 +298,46 @@ defmodule SymphonyElixir.RuntimeTest do
       )
 
     previous_path = System.get_env("PATH")
-    on_exit(fn -> restore_env("PATH", previous_path) end)
+    previous_ssh_config = System.get_env("SYMPHONY_SSH_CONFIG")
+
+    on_exit(fn ->
+      restore_env("PATH", previous_path)
+      restore_env("SYMPHONY_SSH_CONFIG", previous_ssh_config)
+    end)
 
     try do
       workspace_root = Path.join(test_root, "workspaces")
       workspace = Path.join(workspace_root, "MT-DROID-PLAN")
       droid_binary = Path.join(test_root, "droid")
       droid_trace_file = Path.join(test_root, "droid-planning.trace")
+      fake_ssh = Path.join(test_root, "ssh")
+      ssh_trace_file = Path.join(test_root, "ssh.trace")
+      phase_result_path = Path.join([workspace, ".symphony", "phase-result.json"])
       default_model = "custom:CLIProxyAPI-Codex-GPT-5.5-0"
       spec_model = "custom:CLIProxyAPI-Claude-Opus-4.8-0"
 
       File.mkdir_p!(workspace)
       System.put_env("PATH", test_root <> ":" <> (previous_path || ""))
+      System.delete_env("SYMPHONY_SSH_CONFIG")
+
+      File.write!(fake_ssh, """
+      #!/usr/bin/env bash
+      printf 'SSH_ARGV:%s\\n' "$*" >> "#{ssh_trace_file}"
+      last_arg=""
+      for arg do
+        last_arg="$arg"
+      done
+
+      case "$last_arg" in
+        *phase-result.json*)
+          printf 'PHASE_RESULT_WRITE:%s\\n' "$last_arg" >> "#{ssh_trace_file}"
+          ;;
+      esac
+
+      exec /bin/bash -lc "$last_arg"
+      """)
+
+      File.chmod!(fake_ssh, 0o755)
 
       File.write!(droid_binary, """
       #!/usr/bin/env bash
@@ -372,10 +400,10 @@ defmodule SymphonyElixir.RuntimeTest do
           *droid.add_user_message*)
             printf '%s\\n' '{"jsonrpc":"2.0","id":"symphony-droid-add-user-message","result":{"queued":true}}'
             printf '%s\\n' '{"jsonrpc":"2.0","method":"droid.session_notification","params":{"sessionId":"droid-plan-session","notification":{"type":"assistant_text_delta","messageId":"msg-1","blockIndex":0,"textDelta":"Planning summary"}}}'
+            printf '%s\\n' '{"jsonrpc":"2.0","method":"droid.ask_user","id":"ask-1","params":{"toolCallId":"ask-tool-1","questions":[{"index":1,"topic":"Approach","question":"Which approach should I use?","options":["A","B"]}]}}'
             printf '%s\\n' '{"jsonrpc":"2.0","method":"droid.request_permission","id":"permission-routine","params":{"toolUses":[{"toolUse":{"type":"tool_use","id":"tool-routine","name":"exec","input":{"command":"git log --oneline -5"}},"confirmationType":"exec","details":{"type":"exec","fullCommand":"git log --oneline -5","command":"git log --oneline -5","impactLevel":"low"}}],"options":[{"id":"proceed_once","label":"Allow once"},{"id":"cancel","label":"Cancel"}]}}'
             printf '%s\\n' '{"jsonrpc":"2.0","method":"droid.request_permission","id":"permission-beyond","params":{"toolUses":[{"toolUse":{"type":"tool_use","id":"tool-beyond","name":"exec","input":{"command":"rm -rf build-output"}},"confirmationType":"exec","details":{"type":"exec","fullCommand":"rm -rf build-output","command":"rm -rf build-output"}}],"options":[{"id":"proceed_once","label":"Allow once"},{"id":"cancel","label":"Cancel"}]}}'
             printf '%s\\n' '{"jsonrpc":"2.0","method":"droid.request_permission","id":"permission-exitspecmode","params":{"toolUses":[{"toolUse":{"type":"tool_use","id":"tool-exitspecmode","name":"ExitSpecMode","input":{"title":"GlassPass planning spec","plan":"## Understanding\\nCapture the approved plan before leaving spec mode.\\n\\n## Validation Plan\\nRun the scoped runtime test."}}}],"options":[{"id":"proceed_once","label":"Approve plan"},{"id":"cancel","label":"Request changes"}]}}'
-            printf '%s\\n' '{"jsonrpc":"2.0","method":"droid.ask_user","id":"ask-1","params":{"toolCallId":"ask-tool-1","questions":[{"index":1,"topic":"Approach","question":"Which approach should I use?","options":["A","B"]}]}}'
             ;;
           *permission-routine*)
             saw_routine_permission=1
@@ -385,6 +413,9 @@ defmodule SymphonyElixir.RuntimeTest do
             ;;
           *permission-exitspecmode*)
             saw_exitspecmode_permission=1
+            printf 'POST_EXITSPECMODE_APPLYPATCH_ATTEMPT\n' >> "#{droid_trace_file}"
+            printf '%s\n' '{"jsonrpc":"2.0","method":"droid.request_permission","id":"permission-post-exitspecmode-applypatch","params":{"toolUses":[{"toolUse":{"type":"tool_use","id":"tool-applypatch","name":"ApplyPatch","input":{"patch":"*** Begin Patch\n*** Add File: .symphony/phase-result.json\n+{}\n*** End Patch\n"}},"confirmationType":"apply_patch","details":{"type":"apply_patch","impactLevel":"high"}}],"options":[{"id":"proceed_once","label":"Allow once"},{"id":"cancel","label":"Cancel"}]}}'
+            printf '%s\n' '{"jsonrpc":"2.0","method":"droid.session_notification","params":{"sessionId":"droid-plan-session","notification":{"type":"droid_working_state_changed","newState":"idle"}}}'
             ;;
           *ask-1*)
             saw_ask=1
@@ -395,13 +426,6 @@ defmodule SymphonyElixir.RuntimeTest do
             ;;
         esac
 
-        if [ "$saw_routine_permission" = "1" ] && [ "$saw_beyond_permission" = "1" ] && [ "$saw_exitspecmode_permission" = "1" ] && [ "$saw_ask" = "1" ]; then
-          saw_routine_permission=done
-          saw_beyond_permission=done
-          saw_exitspecmode_permission=done
-          saw_ask=done
-          printf '%s\\n' '{"jsonrpc":"2.0","method":"droid.session_notification","params":{"sessionId":"droid-plan-session","notification":{"type":"agent_turn_completed","reason":"end_of_turn","tokenUsage":{"inputTokens":4,"outputTokens":5,"cacheCreationTokens":0,"cacheReadTokens":0,"thinkingTokens":0}}}}'
-        fi
       done
       """)
 
@@ -411,6 +435,7 @@ defmodule SymphonyElixir.RuntimeTest do
         runtime_adapter: "droid",
         workspace_root: workspace_root,
         codex_approval_policy: "never",
+        worker_ssh_hosts: ["gp-agent@localhost"],
         droid_command: "droid",
         droid_model: default_model,
         droid_spec_model: spec_model,
@@ -428,7 +453,7 @@ defmodule SymphonyElixir.RuntimeTest do
         assigned_to_worker: true
       }
 
-      assert {:ok, session} = Runtime.start_session(workspace)
+      assert {:ok, session} = Runtime.start_session(workspace, worker_host: "gp-agent@localhost")
 
       prompt = "plan with default workflow config"
 
@@ -467,6 +492,11 @@ defmodule SymphonyElixir.RuntimeTest do
       assert trace =~ "ARGV:exec --cwd "
       assert trace =~ "--input-format stream-jsonrpc"
       assert trace =~ "--output-format stream-jsonrpc"
+      assert trace =~ "POST_EXITSPECMODE_APPLYPATCH_ATTEMPT"
+
+      ssh_trace = File.read!(ssh_trace_file)
+      assert ssh_trace =~ "gp-agent@localhost bash -lc"
+      assert ssh_trace =~ "PHASE_RESULT_WRITE:"
 
       frames =
         trace
@@ -540,8 +570,11 @@ defmodule SymphonyElixir.RuntimeTest do
       assert add_user_index > init_index
 
       ask_user_index = Enum.find_index(frames, &(&1["id"] == "ask-1"))
+      exitspecmode_index = Enum.find_index(frames, &(&1["id"] == "permission-exitspecmode"))
       close_index = Enum.find_index(frames, &(&1["method"] == "droid.close_session"))
       assert close_index > ask_user_index
+      assert close_index > exitspecmode_index
+      refute Enum.any?(frames, &(&1["id"] == "permission-post-exitspecmode-applypatch"))
 
       assert_received {:droid_update,
                        %{
@@ -573,6 +606,17 @@ defmodule SymphonyElixir.RuntimeTest do
                            "title" => "GlassPass planning spec"
                          }
                        }}
+
+      assert File.exists?(phase_result_path)
+
+      assert %{
+               "phase" => "planning",
+               "outcome" => "complete",
+               "summary" => "GlassPass planning spec",
+               "title" => "GlassPass planning spec",
+               "plan" => "## Understanding\nCapture the approved plan before leaving spec mode.\n\n## Validation Plan\nRun the scoped runtime test.",
+               "workpad" => "## Understanding\nCapture the approved plan before leaving spec mode.\n\n## Validation Plan\nRun the scoped runtime test."
+             } = phase_result_path |> File.read!() |> Jason.decode!()
 
       refute_received {:droid_update,
                        %{
