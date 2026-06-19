@@ -628,7 +628,7 @@ defmodule SymphonyElixir.RuntimeTest do
     end
   end
 
-  test "droid planning terminal ExitSpecMode waits for clean close_session exit" do
+  test "droid planning terminal ExitSpecMode completes when close_session never exits cleanly" do
     test_root =
       Path.join(
         System.tmp_dir!(),
@@ -643,6 +643,8 @@ defmodule SymphonyElixir.RuntimeTest do
       workspace = Path.join(workspace_root, "MT-DROID-TERMINAL-CLOSE")
       droid_binary = Path.join(test_root, "droid")
       droid_trace_file = Path.join(test_root, "droid-planning-terminal-close.trace")
+      close_seen_file = Path.join(test_root, "close-session-seen")
+      phase_result_path = Path.join([workspace, ".symphony", "phase-result.json"])
       default_model = "custom:CLIProxyAPI-Codex-GPT-5.5-0"
       spec_model = "custom:CLIProxyAPI-Claude-Opus-4.8-0"
 
@@ -652,7 +654,7 @@ defmodule SymphonyElixir.RuntimeTest do
       File.write!(droid_binary, """
       #!/usr/bin/env bash
       printf 'ARGV:%s\\n' "$*" >> "#{droid_trace_file}"
-      trap 'printf "TERM_BEFORE_CLEAN_EXIT\\n" >> "#{droid_trace_file}"; exit 137' TERM
+      trap 'printf "TERM_FROM_STOP_PORT\\n" >> "#{droid_trace_file}"; if [ -f "#{phase_result_path}" ]; then printf "PHASE_RESULT_PRESENT_BEFORE_STOP\\n" >> "#{droid_trace_file}"; else printf "PHASE_RESULT_MISSING_BEFORE_STOP\\n" >> "#{droid_trace_file}"; fi; if [ -f "#{close_seen_file}" ]; then printf "CLOSE_SESSION_PRECEDED_STOP\\n" >> "#{droid_trace_file}"; else printf "CLOSE_SESSION_MISSING_BEFORE_STOP\\n" >> "#{droid_trace_file}"; fi; exit 137' TERM
 
       while IFS= read -r line; do
         printf 'STDIN:%s\\n' "$line" >> "#{droid_trace_file}"
@@ -669,11 +671,15 @@ defmodule SymphonyElixir.RuntimeTest do
             printf 'EXITSPECMODE_APPROVED\\n' >> "#{droid_trace_file}"
             ;;
           *droid.close_session*)
+            if [ -f "#{phase_result_path}" ]; then
+              printf 'PHASE_RESULT_PRESENT_BEFORE_CLOSE\\n' >> "#{droid_trace_file}"
+            else
+              printf 'PHASE_RESULT_MISSING_BEFORE_CLOSE\\n' >> "#{droid_trace_file}"
+            fi
             printf 'CLOSE_SESSION_SEEN\\n' >> "#{droid_trace_file}"
+            : > "#{close_seen_file}"
             printf '%s\\n' '{"jsonrpc":"2.0","id":"symphony-droid-close-session","result":{"success":true}}'
-            sleep 0.6
-            printf 'EXIT_AFTER_CLOSE\\n' >> "#{droid_trace_file}"
-            exit 0
+            while true; do read -r -t 0.1 _unused || true; done
             ;;
         esac
       done
@@ -706,17 +712,40 @@ defmodule SymphonyElixir.RuntimeTest do
       assert {:ok, result} =
                Runtime.run_turn(session, "plan and close cleanly", issue, on_message: fn update -> send(self(), {:droid_update, update}) end)
 
-      assert result.exit_code == 0
       assert result.planning_spec_complete == true
+      assert result.status == "completed"
+
+      assert result.result == %{
+               "plan" => "## Understanding\nWait for the child to exit cleanly after close_session.",
+               "summary" => "Terminal close spec",
+               "title" => "Terminal close spec"
+             }
 
       trace = File.read!(droid_trace_file)
-      close_index = trace |> String.split("\n", trim: true) |> Enum.find_index(&(&1 == "CLOSE_SESSION_SEEN"))
-      exit_index = trace |> String.split("\n", trim: true) |> Enum.find_index(&(&1 == "EXIT_AFTER_CLOSE"))
+      trace_lines = String.split(trace, "\n", trim: true)
+      phase_result_before_close_index = Enum.find_index(trace_lines, &(&1 == "PHASE_RESULT_PRESENT_BEFORE_CLOSE"))
+      close_index = Enum.find_index(trace_lines, &(&1 == "CLOSE_SESSION_SEEN"))
+      stop_index = Enum.find_index(trace_lines, &(&1 == "TERM_FROM_STOP_PORT"))
 
+      assert is_integer(phase_result_before_close_index)
       assert is_integer(close_index)
-      assert is_integer(exit_index)
-      assert close_index < exit_index
-      refute trace =~ "TERM_BEFORE_CLEAN_EXIT"
+      assert is_integer(stop_index)
+      assert phase_result_before_close_index < close_index
+      assert close_index < stop_index
+      assert trace =~ "PHASE_RESULT_PRESENT_BEFORE_STOP"
+      assert trace =~ "CLOSE_SESSION_PRECEDED_STOP"
+      refute trace =~ "PHASE_RESULT_MISSING_BEFORE_CLOSE"
+      refute trace =~ "PHASE_RESULT_MISSING_BEFORE_STOP"
+      refute trace =~ "CLOSE_SESSION_MISSING_BEFORE_STOP"
+
+      assert %{
+               "phase" => "planning",
+               "outcome" => "complete",
+               "summary" => "Terminal close spec",
+               "title" => "Terminal close spec",
+               "plan" => "## Understanding\nWait for the child to exit cleanly after close_session.",
+               "workpad" => "## Understanding\nWait for the child to exit cleanly after close_session."
+             } = phase_result_path |> File.read!() |> Jason.decode!()
 
       assert_received {:droid_update,
                        %{
@@ -730,6 +759,8 @@ defmodule SymphonyElixir.RuntimeTest do
                        }}
 
       refute_received {:droid_update, %{event: :turn_failed, reason: {:droid_exit_status, 137}}}
+      refute_received {:droid_update, %{event: :turn_failed, reason: :droid_jsonrpc_terminal_close_timeout}}
+      refute_received {:droid_update, %{event: :turn_failed}}
     after
       File.rm_rf(test_root)
     end

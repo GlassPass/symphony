@@ -20,6 +20,7 @@ defmodule SymphonyElixir.Runtime.Droid do
   @planning_autonomy_level "high"
   @jsonrpc_idle_guard_min_ms 100
   @jsonrpc_idle_guard_max_ms 60_000
+  @jsonrpc_terminal_close_drain_ms 250
   @non_interactive_ask_user_answer "This is a non-interactive Planning run. Use your best judgment and record unresolved decisions under the Questions section."
   @permission_never_comment "Symphony is running unattended with approval_policy: never, so this permission request was denied."
   @permission_routine_comment "Symphony initialized Planning with autonomyLevel=high; this residual low/medium permission request was approved once."
@@ -371,37 +372,40 @@ defmodule SymphonyElixir.Runtime.Droid do
     end
   end
 
-  defp await_jsonrpc_terminal_close(port, cleanup_context, remaining_ms) when remaining_ms <= 0 do
-    stop_port(port, cleanup_context)
-    {:error, :droid_jsonrpc_terminal_close_timeout}
+  defp drain_jsonrpc_terminal_close(port, remaining_ms, output \\ "")
+
+  defp drain_jsonrpc_terminal_close(_port, remaining_ms, output) when remaining_ms <= 0 do
+    {{:error, :droid_jsonrpc_terminal_close_timeout}, output}
   end
 
-  defp await_jsonrpc_terminal_close(port, cleanup_context, remaining_ms) do
+  defp drain_jsonrpc_terminal_close(port, remaining_ms, output) do
     started_ms = System.monotonic_time(:millisecond)
 
     receive do
       {^port, {:exit_status, 0}} ->
-        {:ok, 0}
+        {{:ok, 0}, output}
 
       {^port, {:exit_status, status}} ->
-        {:error, {:droid_exit_status, status}}
+        {{:error, {:droid_exit_status, status}}, output}
 
-      {^port, {:data, _chunk}} ->
+      {^port, {:data, {:eol, chunk}}} ->
         elapsed_ms = System.monotonic_time(:millisecond) - started_ms
-        await_jsonrpc_terminal_close(port, cleanup_context, remaining_ms - elapsed_ms)
+        drain_jsonrpc_terminal_close(port, remaining_ms - elapsed_ms, output <> to_string(chunk) <> "\n")
+
+      {^port, {:data, {:noeol, chunk}}} ->
+        elapsed_ms = System.monotonic_time(:millisecond) - started_ms
+        drain_jsonrpc_terminal_close(port, remaining_ms - elapsed_ms, output <> to_string(chunk))
+
+      {^port, {:data, chunk}} ->
+        elapsed_ms = System.monotonic_time(:millisecond) - started_ms
+        drain_jsonrpc_terminal_close(port, remaining_ms - elapsed_ms, output <> to_string(chunk))
     after
       remaining_ms ->
-        stop_port(port, cleanup_context)
-        {:error, :droid_jsonrpc_terminal_close_timeout}
+        {{:error, :droid_jsonrpc_terminal_close_timeout}, output}
     end
   end
 
-  defp jsonrpc_terminal_close_grace_ms(settings) do
-    settings.read_timeout_ms
-    |> positive_integer_or(5_000)
-    |> max(5_000)
-    |> min(30_000)
-  end
+  defp jsonrpc_terminal_close_drain_ms(_settings), do: @jsonrpc_terminal_close_drain_ms
 
   defp terminal_close_exit_code({:ok, exit_code}), do: exit_code
   defp terminal_close_exit_code({:error, {:droid_exit_status, exit_code}}), do: exit_code
@@ -577,7 +581,6 @@ defmodule SymphonyElixir.Runtime.Droid do
 
   defp complete_jsonrpc_terminal_planning_turn(port, settings, started_at_ms, metadata, on_message, cleanup_context, state) do
     duration_ms = System.monotonic_time(:millisecond) - started_at_ms
-    state = ensure_jsonrpc_close_sent(port, state)
     payload = jsonrpc_completed_payload(%{state | completed?: true})
     result = Map.fetch!(payload, "result")
     summary = Map.fetch!(payload, "summary")
@@ -586,66 +589,79 @@ defmodule SymphonyElixir.Runtime.Droid do
 
     execution_identity = parse_execution_identity(raw_output)
     branch = parse_branch(raw_output)
-    close_result = await_jsonrpc_terminal_close(port, cleanup_context, jsonrpc_terminal_close_grace_ms(settings))
 
     metadata =
       raw_output
       |> output_metadata(duration_ms, metadata)
-      |> Map.put(:exit_code, terminal_close_exit_code(close_result))
       |> Map.put(:session_id, state.session_id || metadata.session_id)
       |> Map.put(:model_id, state.model_id)
       |> maybe_put(:execution_identity, execution_identity)
       |> maybe_put(:branch, branch)
 
-    case close_result do
-      {:ok, close_exit_code} ->
-        case write_planning_phase_result(metadata, result) do
-          :ok ->
-            emit_message(on_message, :turn_completed, metadata, %{
-              payload: payload,
-              raw: raw_output,
-              usage: state.usage,
-              summary: summary,
-              structured_output: result,
-              status: status,
-              planning_spec_complete: true
-            })
+    case write_planning_phase_result(metadata, result) do
+      :ok ->
+        {close_result, close_output} = close_and_stop_jsonrpc_terminal(port, settings, cleanup_context, state)
+        raw_output = raw_output <> close_output
+        duration_ms = System.monotonic_time(:millisecond) - started_at_ms
+        exit_code = terminal_close_exit_code(close_result) || parse_exit_code(raw_output)
 
-            {:ok,
-             %{
-               result: result,
-               summary: summary,
-               status: status,
-               session_id: metadata.session_id,
-               model_id: state.model_id,
-               usage: state.usage,
-               log_path: metadata.log_path,
-               exit_code: close_exit_code,
-               duration_ms: duration_ms,
-               execution_identity: execution_identity,
-               branch: branch,
-               planning_spec_complete: true
-             }}
+        metadata =
+          raw_output
+          |> output_metadata(duration_ms, metadata)
+          |> maybe_put(:exit_code, exit_code)
 
-          {:error, reason} ->
-            fail_jsonrpc_terminal_planning_turn(
-              on_message,
-              metadata,
-              raw_output,
-              {:planning_phase_result_write_failed, reason},
-              "failed to write planning phase-result.json"
-            )
-        end
+        emit_message(on_message, :turn_completed, metadata, %{
+          payload: payload,
+          raw: raw_output,
+          usage: state.usage,
+          summary: summary,
+          structured_output: result,
+          status: status,
+          planning_spec_complete: true
+        })
+
+        {:ok,
+         %{
+           result: result,
+           summary: summary,
+           status: status,
+           session_id: metadata.session_id,
+           model_id: state.model_id,
+           usage: state.usage,
+           log_path: metadata.log_path,
+           exit_code: exit_code,
+           duration_ms: duration_ms,
+           execution_identity: execution_identity,
+           branch: branch,
+           planning_spec_complete: true
+         }}
 
       {:error, reason} ->
+        {close_result, close_output} = close_and_stop_jsonrpc_terminal(port, settings, cleanup_context, state)
+        raw_output = raw_output <> close_output
+        duration_ms = System.monotonic_time(:millisecond) - started_at_ms
+        exit_code = terminal_close_exit_code(close_result) || parse_exit_code(raw_output)
+
+        metadata =
+          raw_output
+          |> output_metadata(duration_ms, metadata)
+          |> maybe_put(:exit_code, exit_code)
+
         fail_jsonrpc_terminal_planning_turn(
           on_message,
           metadata,
           raw_output,
-          reason,
-          "droid JSON-RPC terminal close failed"
+          {:planning_phase_result_write_failed, reason},
+          "failed to write planning phase-result.json"
         )
     end
+  end
+
+  defp close_and_stop_jsonrpc_terminal(port, settings, cleanup_context, state) do
+    ensure_jsonrpc_close_sent(port, state)
+    {close_result, close_output} = drain_jsonrpc_terminal_close(port, jsonrpc_terminal_close_drain_ms(settings))
+    stop_port(port, cleanup_context)
+    {close_result, close_output}
   end
 
   defp fail_jsonrpc_terminal_planning_turn(on_message, metadata, raw_output, reason, message) do
