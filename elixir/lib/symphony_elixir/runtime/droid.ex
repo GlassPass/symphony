@@ -17,8 +17,12 @@ defmodule SymphonyElixir.Runtime.Droid do
   @factory_api_version "1.0.0"
   @factory_protocol_version "1.86.0"
   @planning_spec_reasoning_effort "high"
+  @planning_autonomy_level "high"
+  @jsonrpc_idle_guard_min_ms 100
+  @jsonrpc_idle_guard_max_ms 60_000
   @non_interactive_ask_user_answer "This is a non-interactive Planning run. Use your best judgment and record unresolved decisions under the Questions section."
   @permission_never_comment "Symphony is running unattended with approval_policy: never, so this permission request was denied."
+  @permission_routine_comment "Symphony initialized Planning with autonomyLevel=high; this residual low/medium permission request was approved once."
 
   @type session :: %{
           required(:runtime_adapter) => String.t(),
@@ -124,10 +128,14 @@ defmodule SymphonyElixir.Runtime.Droid do
       structured_output: %{},
       usage: %{},
       completed?: false,
-      close_sent?: false
+      close_sent?: false,
+      idle_guard_started_at_ms: nil,
+      idle_guard_reason: nil
     }
 
     with :ok <- send_jsonrpc_message(port, initialize_session_message(settings, metadata.workspace_path, issue)),
+         {:ok, state} <-
+           await_jsonrpc_initialization(port, settings, started_at_ms, metadata, on_message, cleanup_context, state),
          :ok <- send_jsonrpc_message(port, add_user_message_message(prompt)) do
       await_jsonrpc_completion(port, settings, started_at_ms, metadata, on_message, cleanup_context, state)
     else
@@ -136,6 +144,84 @@ defmodule SymphonyElixir.Runtime.Droid do
         stop_port(port, cleanup_context)
         emit_message(on_message, :turn_failed, metadata, %{reason: reason, duration_ms: duration_ms})
         {:error, reason}
+    end
+  end
+
+  defp await_jsonrpc_initialization(port, settings, started_at_ms, metadata, on_message, cleanup_context, state) do
+    elapsed_ms = System.monotonic_time(:millisecond) - started_at_ms
+    remaining_ms = settings.turn_timeout_ms - elapsed_ms
+
+    if remaining_ms <= 0 do
+      {:error, :droid_jsonrpc_initialize_timeout}
+    else
+      receive_timeout_ms = min(heartbeat_interval_ms(settings), remaining_ms)
+
+      receive do
+        {^port, {:data, {:eol, chunk}}} ->
+          line = state.pending_line <> to_string(chunk)
+          state = %{state | pending_line: "", output: state.output <> line <> "\n"}
+          previous_metadata = metadata
+          duration_ms = System.monotonic_time(:millisecond) - started_at_ms
+          metadata = output_metadata(state.output, duration_ms, metadata)
+          emit_new_runtime_evidence_notifications(on_message, previous_metadata, metadata)
+          emit_output_activity(on_message, metadata, duration_ms)
+
+          case Jason.decode(to_string(line)) do
+            {:ok, %{"id" => @jsonrpc_initialize_id, "result" => result}} ->
+              {:ok, maybe_put_jsonrpc_session_id(state, jsonrpc_session_id(result))}
+
+            {:ok, %{"id" => _id, "error" => error}} ->
+              {:error, {:droid_jsonrpc_error, error}}
+
+            _ ->
+              case handle_jsonrpc_line(port, line, metadata, on_message, state) do
+                {:ok, state} ->
+                  await_jsonrpc_initialization(
+                    port,
+                    settings,
+                    started_at_ms,
+                    metadata,
+                    on_message,
+                    cleanup_context,
+                    state
+                  )
+
+                {:error, reason, _state} ->
+                  {:error, reason}
+              end
+          end
+
+        {^port, {:data, {:noeol, chunk}}} ->
+          state = %{state | pending_line: state.pending_line <> to_string(chunk)}
+
+          await_jsonrpc_initialization(
+            port,
+            settings,
+            started_at_ms,
+            metadata,
+            on_message,
+            cleanup_context,
+            state
+          )
+
+        {^port, {:exit_status, status}} ->
+          {:error, {:droid_exit_status, status}}
+      after
+        receive_timeout_ms ->
+          duration_ms = System.monotonic_time(:millisecond) - started_at_ms
+          metadata = output_metadata(state.output <> state.pending_line, duration_ms, metadata)
+          emit_heartbeat(on_message, metadata, settings, duration_ms)
+
+          await_jsonrpc_initialization(
+            port,
+            settings,
+            started_at_ms,
+            metadata,
+            on_message,
+            cleanup_context,
+            state
+          )
+      end
     end
   end
 
@@ -197,18 +283,86 @@ defmodule SymphonyElixir.Runtime.Droid do
         receive_timeout_ms ->
           duration_ms = System.monotonic_time(:millisecond) - started_at_ms
           metadata = output_metadata(state.output <> state.pending_line, duration_ms, metadata)
-          emit_heartbeat(on_message, metadata, settings, duration_ms)
 
-          await_jsonrpc_completion(
-            port,
-            settings,
-            started_at_ms,
-            metadata,
-            on_message,
-            cleanup_context,
-            state
-          )
+          case jsonrpc_idle_guard_expired?(state, settings, duration_ms) do
+            {:expired, reason, guard_elapsed_ms} ->
+              handle_jsonrpc_idle_guard_timeout(
+                port,
+                state,
+                reason,
+                guard_elapsed_ms,
+                duration_ms,
+                metadata,
+                on_message,
+                cleanup_context
+              )
+
+            :ok ->
+              emit_heartbeat(on_message, metadata, settings, duration_ms)
+
+              await_jsonrpc_completion(
+                port,
+                settings,
+                started_at_ms,
+                metadata,
+                on_message,
+                cleanup_context,
+                state
+              )
+          end
       end
+    end
+  end
+
+  defp handle_jsonrpc_idle_guard_timeout(
+         port,
+         state,
+         guard_reason,
+         guard_elapsed_ms,
+         duration_ms,
+         metadata,
+         on_message,
+         cleanup_context
+       ) do
+    state = ensure_jsonrpc_close_sent(port, state)
+    await_jsonrpc_guard_close(port, cleanup_context, 250)
+
+    reason = {:droid_jsonrpc_idle_without_completion, guard_reason}
+
+    emit_message(on_message, :turn_failed, metadata, %{
+      reason: reason,
+      raw: state.output <> state.pending_line,
+      duration_ms: duration_ms,
+      payload: %{
+        "error" => %{
+          "message" => "droid JSON-RPC turn reached idle without completion",
+          "guard_reason" => to_string(guard_reason),
+          "guard_elapsed_ms" => guard_elapsed_ms
+        },
+        "raw" => state.output <> state.pending_line
+      }
+    })
+
+    {:error, reason}
+  end
+
+  defp await_jsonrpc_guard_close(port, cleanup_context, remaining_ms) when remaining_ms <= 0 do
+    stop_port(port, cleanup_context)
+  end
+
+  defp await_jsonrpc_guard_close(port, cleanup_context, remaining_ms) do
+    started_ms = System.monotonic_time(:millisecond)
+
+    receive do
+      {^port, {:exit_status, _status}} ->
+        :ok
+
+      {^port, {:data, _chunk}} ->
+        elapsed_ms = System.monotonic_time(:millisecond) - started_ms
+        await_jsonrpc_guard_close(port, cleanup_context, remaining_ms - elapsed_ms)
+    after
+      remaining_ms ->
+        stop_port(port, cleanup_context)
     end
   end
 
@@ -233,14 +387,25 @@ defmodule SymphonyElixir.Runtime.Droid do
         {:ok, state}
 
       {:ok, %{"method" => "droid.request_permission", "id" => id} = payload} ->
-        response = %{"selectedOption" => "cancel", "comment" => @permission_never_comment}
+        decision = request_permission_decision(payload)
+        response = %{"selectedOption" => decision.selected_option, "comment" => decision.comment}
         :ok = send_jsonrpc_response(port, id, response)
 
-        emit_message(on_message, :permission_auto_denied, metadata, %{
+        log_permission_decision(decision, payload, metadata)
+
+        emit_message(on_message, decision.event, metadata, %{
           payload: payload,
           raw: line,
-          decision: "cancel"
+          decision: decision.selected_option,
+          reason: decision.reason
         })
+
+        state =
+          if decision.selected_option == "cancel" do
+            maybe_start_jsonrpc_idle_guard(state, :permission_denied)
+          else
+            mark_jsonrpc_progress(state)
+          end
 
         {:ok, state}
 
@@ -281,17 +446,15 @@ defmodule SymphonyElixir.Runtime.Droid do
       |> maybe_append_jsonrpc_text(type, notification)
       |> maybe_put_jsonrpc_structured_output(type, notification)
       |> maybe_put_jsonrpc_usage(type, notification)
+      |> maybe_update_jsonrpc_idle_guard(type, notification)
 
     if jsonrpc_turn_completed?(type) do
-      state = %{state | completed?: true}
+      state = %{state | completed?: true} |> clear_jsonrpc_idle_guard() |> mark_jsonrpc_progress()
 
       if state.close_sent? do
         state
       else
-        case send_jsonrpc_message(port, close_session_message()) do
-          :ok -> %{state | close_sent?: true}
-          {:error, _reason} -> state
-        end
+        ensure_jsonrpc_close_sent(port, state)
       end
     else
       state
@@ -752,6 +915,7 @@ defmodule SymphonyElixir.Runtime.Droid do
         "modelId" => settings.model,
         "reasoningEffort" => @planning_spec_reasoning_effort,
         "interactionMode" => "spec",
+        "autonomyLevel" => @planning_autonomy_level,
         "specModeModelId" => planning_spec_model(settings),
         "specModeReasoningEffort" => @planning_spec_reasoning_effort,
         "title" => "#{issue_identifier}: #{issue_title(issue)}",
@@ -873,6 +1037,228 @@ defmodule SymphonyElixir.Runtime.Droid do
   defp question_text(%{"prompt" => prompt}) when is_binary(prompt), do: prompt
   defp question_text(_question), do: "Operator input requested"
 
+  defp request_permission_decision(payload) do
+    proceed_option = permission_proceed_once_option(payload)
+    routine? = low_or_medium_permission_request?(payload)
+
+    selected_option =
+      cond do
+        routine? and is_binary(proceed_option) -> proceed_option
+        true -> "cancel"
+      end
+
+    if selected_option == "cancel" do
+      %{
+        selected_option: selected_option,
+        comment: @permission_never_comment,
+        event: :permission_auto_denied,
+        reason: if(routine?, do: :routine_permission_without_proceed_option, else: :beyond_high_or_unknown)
+      }
+    else
+      %{
+        selected_option: selected_option,
+        comment: @permission_routine_comment,
+        event: :permission_auto_proceeded,
+        reason: :low_or_medium_impact
+      }
+    end
+  end
+
+  defp log_permission_decision(%{selected_option: "cancel", reason: reason}, payload, metadata) do
+    Logger.warning(
+      "Droid JSON-RPC request_permission auto-denied for issue_identifier=#{Map.get(metadata, :issue_identifier)} reason=#{inspect(reason)} tool_names=#{inspect(permission_tool_names(payload))}"
+    )
+  end
+
+  defp log_permission_decision(%{selected_option: selected_option, reason: reason}, payload, metadata) do
+    Logger.info(
+      "Droid JSON-RPC request_permission auto-answered for issue_identifier=#{Map.get(metadata, :issue_identifier)} selected_option=#{selected_option} reason=#{inspect(reason)} tool_names=#{inspect(permission_tool_names(payload))}"
+    )
+  end
+
+  defp permission_proceed_once_option(payload) do
+    payload
+    |> permission_option_values()
+    |> Enum.find(&(&1 == "proceed_once"))
+  end
+
+  defp permission_option_values(payload) do
+    payload
+    |> permission_params()
+    |> Map.get("options", [])
+    |> case do
+      options when is_list(options) -> options
+      _options -> []
+    end
+    |> Enum.map(&first_string(&1, ["id", "value"]))
+    |> Enum.reject(&is_nil/1)
+  end
+
+  defp low_or_medium_permission_request?(payload) do
+    tool_uses = permission_tool_uses(payload)
+    tool_uses != [] and Enum.all?(tool_uses, &low_or_medium_tool_use?/1)
+  end
+
+  defp low_or_medium_tool_use?(tool_use) when is_map(tool_use) do
+    case permission_impact_level(tool_use) do
+      level when level in ["low", "medium"] -> true
+      level when level in ["high", "critical", "danger", "dangerous", "destructive"] -> false
+      _level -> routine_tool_use?(tool_use)
+    end
+  end
+
+  defp low_or_medium_tool_use?(_tool_use), do: false
+
+  defp routine_tool_use?(tool_use) do
+    confirmation_type = permission_confirmation_type(tool_use)
+    tool_name = permission_tool_name(tool_use)
+    command = permission_command(tool_use)
+
+    cond do
+      confirmation_type in ["filesystem-read", "filesystem_read", "read", "textFile/read", "fs_read_text_file"] ->
+        true
+
+      confirmation_type == "mcp_tool" ->
+        read_only_tool_name?(tool_name)
+
+      confirmation_type == "exec" ->
+        read_only_exec_command?(command)
+
+      read_only_tool_name?(tool_name) ->
+        true
+
+      true ->
+        false
+    end
+  end
+
+  defp permission_params(%{"params" => params}) when is_map(params), do: params
+  defp permission_params(_payload), do: %{}
+
+  defp permission_tool_uses(payload) do
+    params = permission_params(payload)
+
+    case Map.get(params, "toolUses") || Map.get(params, "tool_uses") do
+      tool_uses when is_list(tool_uses) -> tool_uses
+      _tool_uses -> []
+    end
+  end
+
+  defp permission_tool_names(payload) do
+    payload
+    |> permission_tool_uses()
+    |> Enum.map(&permission_tool_name/1)
+    |> Enum.reject(&is_nil/1)
+  end
+
+  defp permission_impact_level(tool_use) do
+    case first_nested_string(tool_use, ["impactLevel", "impact_level", "riskLevel", "risk_level", "level"]) do
+      level when is_binary(level) -> String.downcase(level)
+      _level -> nil
+    end
+  end
+
+  defp permission_confirmation_type(tool_use) do
+    tool_use
+    |> first_nested_string(["confirmationType", "confirmation_type"])
+    |> downcase_string()
+  end
+
+  defp permission_tool_name(tool_use) do
+    first_nested_string(tool_use, ["toolName", "tool_name", "name"])
+  end
+
+  defp permission_command(tool_use) do
+    first_nested_string(tool_use, ["fullCommand", "full_command", "command"])
+  end
+
+  defp read_only_tool_name?(nil), do: false
+
+  defp read_only_tool_name?(tool_name) when is_binary(tool_name) do
+    normalized = String.downcase(tool_name)
+    Regex.match?(~r/(^|[_\-.])(get|list|read|search|find|fetch|view|lookup)([_\-.]|$)/, normalized)
+  end
+
+  defp read_only_tool_name?(_tool_name), do: false
+
+  defp read_only_exec_command?(nil), do: false
+
+  defp read_only_exec_command?(command) when is_binary(command) do
+    normalized =
+      command
+      |> String.trim()
+      |> String.downcase()
+
+    read_only_prefixes = [
+      "cat ",
+      "date",
+      "find ",
+      "git branch",
+      "git diff",
+      "git log",
+      "git ls-files",
+      "git rev-parse",
+      "git show",
+      "git status",
+      "grep ",
+      "head ",
+      "jq ",
+      "ls",
+      "pwd",
+      "rg ",
+      "sed -n",
+      "tail ",
+      "wc ",
+      "whoami"
+    ]
+
+    destructive_fragments = [
+      " >",
+      ">>",
+      " -delete",
+      " -exec",
+      " chmod ",
+      " chown ",
+      " cp ",
+      " curl ",
+      " git checkout",
+      " git clean",
+      " git reset",
+      " kill ",
+      " mv ",
+      " rm ",
+      " sudo ",
+      " wget "
+    ]
+
+    String.length(normalized) > 0 and
+      Enum.any?(read_only_prefixes, &String.starts_with?(normalized, &1)) and
+      not Enum.any?(destructive_fragments, &String.contains?(normalized, &1))
+  end
+
+  defp read_only_exec_command?(_command), do: false
+
+  defp first_nested_string(term, keys) when is_map(term) do
+    direct = first_string(term, keys)
+
+    if is_binary(direct) do
+      direct
+    else
+      term
+      |> Map.values()
+      |> Enum.find_value(&first_nested_string(&1, keys))
+    end
+  end
+
+  defp first_nested_string(term, keys) when is_list(term) do
+    Enum.find_value(term, &first_nested_string(&1, keys))
+  end
+
+  defp first_nested_string(_term, _keys), do: nil
+
+  defp downcase_string(value) when is_binary(value), do: String.downcase(value)
+  defp downcase_string(_value), do: nil
+
   defp jsonrpc_session_id(result) when is_map(result) do
     first_string(result, ["sessionId", "session_id", "id"])
   end
@@ -915,6 +1301,95 @@ defmodule SymphonyElixir.Runtime.Droid do
   end
 
   defp maybe_put_jsonrpc_usage(state, _type, _notification), do: state
+
+  defp maybe_update_jsonrpc_idle_guard(state, type, notification) do
+    cond do
+      jsonrpc_idle_notification?(type, notification) ->
+        maybe_start_jsonrpc_idle_guard(state, :droid_idle)
+
+      jsonrpc_progress_notification?(type, notification) ->
+        mark_jsonrpc_progress(state)
+
+      true ->
+        state
+    end
+  end
+
+  defp jsonrpc_idle_notification?("droid_working_state_changed", %{"newState" => "idle"}), do: true
+  defp jsonrpc_idle_notification?("droid_working_state_changed", %{"new_state" => "idle"}), do: true
+  defp jsonrpc_idle_notification?(_type, _notification), do: false
+
+  defp jsonrpc_progress_notification?(type, notification) do
+    type in [
+      "assistant_text_delta",
+      "assistant_text_complete",
+      "thinking_text_delta",
+      "thinking_text_complete",
+      "structured_output",
+      "tool_progress_update",
+      "create_message"
+    ] or jsonrpc_active_working_state?(type, notification)
+  end
+
+  defp jsonrpc_active_working_state?("droid_working_state_changed", %{"newState" => state}) do
+    state in ["thinking", "streaming_assistant_message", "executing_tool", "compacting_conversation"]
+  end
+
+  defp jsonrpc_active_working_state?("droid_working_state_changed", %{"new_state" => state}) do
+    state in ["thinking", "streaming_assistant_message", "executing_tool", "compacting_conversation"]
+  end
+
+  defp jsonrpc_active_working_state?(_type, _notification), do: false
+
+  defp mark_jsonrpc_progress(state) do
+    clear_jsonrpc_idle_guard(state)
+  end
+
+  defp maybe_start_jsonrpc_idle_guard(%{idle_guard_started_at_ms: started_at_ms} = state, _reason)
+       when is_integer(started_at_ms) do
+    state
+  end
+
+  defp maybe_start_jsonrpc_idle_guard(state, reason) do
+    state
+    |> Map.put(:idle_guard_started_at_ms, System.monotonic_time(:millisecond))
+    |> Map.put(:idle_guard_reason, reason)
+  end
+
+  defp clear_jsonrpc_idle_guard(state) do
+    state
+    |> Map.put(:idle_guard_started_at_ms, nil)
+    |> Map.put(:idle_guard_reason, nil)
+  end
+
+  defp jsonrpc_idle_guard_expired?(%{idle_guard_started_at_ms: started_at_ms} = state, settings, _duration_ms)
+       when is_integer(started_at_ms) do
+    guard_elapsed_ms = System.monotonic_time(:millisecond) - started_at_ms
+
+    if guard_elapsed_ms >= jsonrpc_idle_guard_budget_ms(settings) do
+      {:expired, state.idle_guard_reason || :idle, guard_elapsed_ms}
+    else
+      :ok
+    end
+  end
+
+  defp jsonrpc_idle_guard_expired?(_state, _settings, _duration_ms), do: :ok
+
+  defp jsonrpc_idle_guard_budget_ms(settings) do
+    settings.stall_timeout_ms
+    |> positive_integer_or(@jsonrpc_idle_guard_max_ms)
+    |> min(@jsonrpc_idle_guard_max_ms)
+    |> max(@jsonrpc_idle_guard_min_ms)
+  end
+
+  defp ensure_jsonrpc_close_sent(_port, %{close_sent?: true} = state), do: state
+
+  defp ensure_jsonrpc_close_sent(port, state) do
+    case send_jsonrpc_message(port, close_session_message()) do
+      :ok -> %{state | close_sent?: true}
+      {:error, _reason} -> state
+    end
+  end
 
   defp jsonrpc_turn_completed?("agent_turn_completed"), do: true
   defp jsonrpc_turn_completed?(_type), do: false

@@ -114,7 +114,7 @@ defmodule SymphonyElixir.RuntimeTest do
       File.mkdir_p!(workspace)
 
       File.write!(codex_binary, """
-      #!/bin/sh
+      #!/usr/bin/env bash
       trace_file="#{trace_file}"
       count=0
       printf 'ARGV:%s\\n' "$*" >> "$trace_file"
@@ -312,10 +312,11 @@ defmodule SymphonyElixir.RuntimeTest do
       System.put_env("PATH", test_root <> ":" <> (previous_path || ""))
 
       File.write!(droid_binary, """
-      #!/bin/sh
+      #!/usr/bin/env bash
       printf 'ARGV:%s\\n' "$*" >> "#{droid_trace_file}"
       printf 'CWD:%s\\n' "$PWD" >> "#{droid_trace_file}"
-      saw_permission=0
+      saw_routine_permission=0
+      saw_beyond_permission=0
       saw_ask=0
 
       reject_bare_frame() {
@@ -352,16 +353,33 @@ defmodule SymphonyElixir.RuntimeTest do
 
         case "$line" in
           *droid.initialize_session*)
+            if IFS= read -r -t 1 early_line; then
+              printf 'STDIN:%s\\n' "$early_line" >> "#{droid_trace_file}"
+              reject_bare_frame "$early_line"
+
+              case "$early_line" in
+                *droid.add_user_message*)
+                  printf 'ORDER:add_user_message_before_init_response\\n' >> "#{droid_trace_file}"
+                  printf '%s\\n' '{"jsonrpc":"2.0","id":"symphony-droid-add-user-message","error":{"code":-32603,"message":"No active session. Call initialize_session or load_session first."}}'
+                  exit 19
+                  ;;
+              esac
+            fi
+
             printf '%s\\n' '{"jsonrpc":"2.0","id":"symphony-droid-init","result":{"sessionId":"droid-plan-session","session":{"messages":[]},"settings":{}}}'
             ;;
           *droid.add_user_message*)
             printf '%s\\n' '{"jsonrpc":"2.0","id":"symphony-droid-add-user-message","result":{"queued":true}}'
             printf '%s\\n' '{"jsonrpc":"2.0","method":"droid.session_notification","params":{"sessionId":"droid-plan-session","notification":{"type":"assistant_text_delta","messageId":"msg-1","blockIndex":0,"textDelta":"Planning summary"}}}'
-            printf '%s\\n' '{"jsonrpc":"2.0","method":"droid.request_permission","id":"permission-1","params":{"toolUses":[{"toolUse":{"type":"tool_use","id":"tool-1","name":"exec","input":{"command":"echo blocked"}},"confirmationType":"exec","details":{"type":"exec","fullCommand":"echo blocked","command":"echo blocked"}}],"options":[{"id":"cancel","label":"Cancel"}]}}'
+            printf '%s\\n' '{"jsonrpc":"2.0","method":"droid.request_permission","id":"permission-routine","params":{"toolUses":[{"toolUse":{"type":"tool_use","id":"tool-routine","name":"exec","input":{"command":"git log --oneline -5"}},"confirmationType":"exec","details":{"type":"exec","fullCommand":"git log --oneline -5","command":"git log --oneline -5","impactLevel":"low"}}],"options":[{"id":"proceed_once","label":"Allow once"},{"id":"cancel","label":"Cancel"}]}}'
+            printf '%s\\n' '{"jsonrpc":"2.0","method":"droid.request_permission","id":"permission-beyond","params":{"toolUses":[{"toolUse":{"type":"tool_use","id":"tool-beyond","name":"exec","input":{"command":"rm -rf build-output"}},"confirmationType":"exec","details":{"type":"exec","fullCommand":"rm -rf build-output","command":"rm -rf build-output"}}],"options":[{"id":"proceed_once","label":"Allow once"},{"id":"cancel","label":"Cancel"}]}}'
             printf '%s\\n' '{"jsonrpc":"2.0","method":"droid.ask_user","id":"ask-1","params":{"toolCallId":"ask-tool-1","questions":[{"index":1,"topic":"Approach","question":"Which approach should I use?","options":["A","B"]}]}}'
             ;;
-          *permission-1*)
-            saw_permission=1
+          *permission-routine*)
+            saw_routine_permission=1
+            ;;
+          *permission-beyond*)
+            saw_beyond_permission=1
             ;;
           *ask-1*)
             saw_ask=1
@@ -372,8 +390,9 @@ defmodule SymphonyElixir.RuntimeTest do
             ;;
         esac
 
-        if [ "$saw_permission" = "1" ] && [ "$saw_ask" = "1" ]; then
-          saw_permission=done
+        if [ "$saw_routine_permission" = "1" ] && [ "$saw_beyond_permission" = "1" ] && [ "$saw_ask" = "1" ]; then
+          saw_routine_permission=done
+          saw_beyond_permission=done
           saw_ask=done
           printf '%s\\n' '{"jsonrpc":"2.0","method":"droid.session_notification","params":{"sessionId":"droid-plan-session","notification":{"type":"agent_turn_completed","reason":"end_of_turn","tokenUsage":{"inputTokens":4,"outputTokens":5,"cacheCreationTokens":0,"cacheReadTokens":0,"thinkingTokens":0}}}}'
         fi
@@ -449,7 +468,8 @@ defmodule SymphonyElixir.RuntimeTest do
 
       init_frame = Enum.find(frames, &(&1["method"] == "droid.initialize_session"))
       add_user_frame = Enum.find(frames, &(&1["method"] == "droid.add_user_message"))
-      permission_frame = Enum.find(frames, &(&1["id"] == "permission-1"))
+      routine_permission_frame = Enum.find(frames, &(&1["id"] == "permission-routine"))
+      beyond_permission_frame = Enum.find(frames, &(&1["id"] == "permission-beyond"))
       ask_user_frame = Enum.find(frames, &(&1["id"] == "ask-1"))
       close_frame = Enum.find(frames, &(&1["method"] == "droid.close_session"))
 
@@ -462,7 +482,7 @@ defmodule SymphonyElixir.RuntimeTest do
                } = frame
       end)
 
-      Enum.each([permission_frame, ask_user_frame], fn frame ->
+      Enum.each([routine_permission_frame, beyond_permission_frame, ask_user_frame], fn frame ->
         assert %{
                  "jsonrpc" => "2.0",
                  "type" => "response",
@@ -474,6 +494,7 @@ defmodule SymphonyElixir.RuntimeTest do
       assert %{
                "params" => %{
                  "interactionMode" => "spec",
+                 "autonomyLevel" => "high",
                  "specModeModelId" => ^spec_model,
                  "specModeReasoningEffort" => "high",
                  "cwd" => _cwd,
@@ -484,7 +505,10 @@ defmodule SymphonyElixir.RuntimeTest do
       assert is_binary(machine_id) and machine_id != ""
       assert get_in(add_user_frame, ["params", "text"]) == prompt
 
-      assert get_in(permission_frame, ["result", "selectedOption"]) == "cancel"
+      assert get_in(routine_permission_frame, ["result", "selectedOption"]) == "proceed_once"
+      assert get_in(routine_permission_frame, ["result", "comment"]) =~ "autonomyLevel=high"
+
+      assert get_in(beyond_permission_frame, ["result", "selectedOption"]) == "cancel"
 
       assert [%{"answer" => canned_answer, "index" => 1, "question" => "Which approach should I use?"}] =
                get_in(ask_user_frame, ["result", "answers"])
@@ -493,9 +517,145 @@ defmodule SymphonyElixir.RuntimeTest do
 
       assert get_in(close_frame, ["params", "reason"]) == "other"
 
+      refute trace =~ "ORDER:add_user_message_before_init_response"
+
+      init_index = Enum.find_index(frames, &(&1["method"] == "droid.initialize_session"))
+      add_user_index = Enum.find_index(frames, &(&1["method"] == "droid.add_user_message"))
+      assert add_user_index > init_index
+
       ask_user_index = Enum.find_index(frames, &(&1["id"] == "ask-1"))
       close_index = Enum.find_index(frames, &(&1["method"] == "droid.close_session"))
       assert close_index > ask_user_index
+
+      assert_received {:droid_update,
+                       %{
+                         event: :permission_auto_proceeded,
+                         decision: "proceed_once",
+                         reason: :low_or_medium_impact
+                       }}
+
+      assert_received {:droid_update,
+                       %{
+                         event: :permission_auto_denied,
+                         decision: "cancel",
+                         reason: :beyond_high_or_unknown
+                       }}
+    after
+      File.rm_rf(test_root)
+    end
+  end
+
+  test "droid planning idle guard closes jsonrpc session after denied permission without completion" do
+    test_root =
+      Path.join(
+        System.tmp_dir!(),
+        "symphony-elixir-runtime-droid-planning-idle-#{System.unique_integer([:positive])}"
+      )
+
+    previous_path = System.get_env("PATH")
+    on_exit(fn -> restore_env("PATH", previous_path) end)
+
+    try do
+      workspace_root = Path.join(test_root, "workspaces")
+      workspace = Path.join(workspace_root, "MT-DROID-IDLE")
+      droid_binary = Path.join(test_root, "droid")
+      droid_trace_file = Path.join(test_root, "droid-planning-idle.trace")
+      default_model = "custom:CLIProxyAPI-Codex-GPT-5.5-0"
+      spec_model = "custom:CLIProxyAPI-Claude-Opus-4.8-0"
+
+      File.mkdir_p!(workspace)
+      System.put_env("PATH", test_root <> ":" <> (previous_path || ""))
+
+      File.write!(droid_binary, """
+      #!/usr/bin/env bash
+      printf 'ARGV:%s\\n' "$*" >> "#{droid_trace_file}"
+
+      while IFS= read -r line; do
+        printf 'STDIN:%s\\n' "$line" >> "#{droid_trace_file}"
+
+        case "$line" in
+          *droid.initialize_session*)
+            printf '%s\\n' '{"jsonrpc":"2.0","id":"symphony-droid-init","result":{"sessionId":"droid-idle-session","session":{"messages":[]},"settings":{}}}'
+            ;;
+          *droid.add_user_message*)
+            printf '%s\\n' '{"jsonrpc":"2.0","id":"symphony-droid-add-user-message","result":{"queued":true}}'
+            printf '%s\\n' '{"jsonrpc":"2.0","method":"droid.request_permission","id":"permission-danger","params":{"toolUses":[{"toolUse":{"type":"tool_use","id":"tool-danger","name":"exec","input":{"command":"rm -rf build-output"}},"confirmationType":"exec","details":{"type":"exec","fullCommand":"rm -rf build-output","command":"rm -rf build-output"}}],"options":[{"id":"proceed_once","label":"Allow once"},{"id":"cancel","label":"Cancel"}]}}'
+            printf '%s\\n' '{"jsonrpc":"2.0","method":"droid.session_notification","params":{"sessionId":"droid-idle-session","notification":{"type":"droid_working_state_changed","newState":"idle"}}}'
+            ;;
+          *permission-danger*)
+            printf 'DENIED:%s\\n' "$line" >> "#{droid_trace_file}"
+            ;;
+          *droid.close_session*)
+            printf '%s\\n' '{"jsonrpc":"2.0","id":"symphony-droid-close-session","result":{"success":true}}'
+            exit 0
+            ;;
+        esac
+      done
+      """)
+
+      File.chmod!(droid_binary, 0o755)
+
+      write_workflow_file!(Workflow.workflow_file_path(),
+        runtime_adapter: "droid",
+        workspace_root: workspace_root,
+        droid_command: "droid",
+        droid_model: default_model,
+        droid_spec_model: spec_model,
+        droid_turn_timeout_ms: 5_000,
+        droid_read_timeout_ms: 20,
+        droid_stall_timeout_ms: 100
+      )
+
+      issue = %Issue{
+        id: "issue-runtime-droid-planning-idle",
+        identifier: "MT-DROID-IDLE",
+        title: "Runtime Droid planning idle guard",
+        description: "Use Droid planning adapter",
+        state: "Planning",
+        assigned_to_worker: true
+      }
+
+      assert {:ok, session} = Runtime.start_session(workspace)
+
+      started_ms = System.monotonic_time(:millisecond)
+
+      assert {:error, {:droid_jsonrpc_idle_without_completion, :permission_denied}} =
+               Runtime.run_turn(session, "plan without hanging", issue, on_message: fn update -> send(self(), {:droid_update, update}) end)
+
+      elapsed_ms = System.monotonic_time(:millisecond) - started_ms
+      assert elapsed_ms < 2_000
+
+      trace = File.read!(droid_trace_file)
+
+      frames =
+        trace
+        |> String.split("\n", trim: true)
+        |> Enum.filter(&String.starts_with?(&1, "STDIN:"))
+        |> Enum.map(fn line ->
+          line
+          |> String.trim_leading("STDIN:")
+          |> Jason.decode!()
+        end)
+
+      permission_frame = Enum.find(frames, &(&1["id"] == "permission-danger"))
+      close_frame = Enum.find(frames, &(&1["method"] == "droid.close_session"))
+
+      assert get_in(permission_frame, ["result", "selectedOption"]) == "cancel"
+      assert %{"type" => "request", "factoryApiVersion" => "1.0.0"} = close_frame
+      assert get_in(close_frame, ["params", "reason"]) == "other"
+
+      assert_received {:droid_update,
+                       %{
+                         event: :permission_auto_denied,
+                         decision: "cancel",
+                         reason: :beyond_high_or_unknown
+                       }}
+
+      assert_received {:droid_update,
+                       %{
+                         event: :turn_failed,
+                         reason: {:droid_jsonrpc_idle_without_completion, :permission_denied}
+                       }}
     after
       File.rm_rf(test_root)
     end
