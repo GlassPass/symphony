@@ -23,6 +23,7 @@ defmodule SymphonyElixir.Runtime.Droid do
   @non_interactive_ask_user_answer "This is a non-interactive Planning run. Use your best judgment and record unresolved decisions under the Questions section."
   @permission_never_comment "Symphony is running unattended with approval_policy: never, so this permission request was denied."
   @permission_routine_comment "Symphony initialized Planning with autonomyLevel=high; this residual low/medium permission request was approved once."
+  @permission_exit_spec_mode_comment "Approved ExitSpecMode for this non-interactive Planning spec turn after capturing the plan."
 
   @type session :: %{
           required(:runtime_adapter) => String.t(),
@@ -130,7 +131,8 @@ defmodule SymphonyElixir.Runtime.Droid do
       completed?: false,
       close_sent?: false,
       idle_guard_started_at_ms: nil,
-      idle_guard_reason: nil
+      idle_guard_reason: nil,
+      planning_spec_path: true
     }
 
     with :ok <- send_jsonrpc_message(port, initialize_session_message(settings, metadata.workspace_path, issue)),
@@ -387,7 +389,8 @@ defmodule SymphonyElixir.Runtime.Droid do
         {:ok, state}
 
       {:ok, %{"method" => "droid.request_permission", "id" => id} = payload} ->
-        decision = request_permission_decision(payload)
+        decision = request_permission_decision(payload, state)
+        state = maybe_put_exitspecmode_structured_output(state, payload, decision)
         response = %{"selectedOption" => decision.selected_option, "comment" => decision.comment}
         :ok = send_jsonrpc_response(port, id, response)
 
@@ -1037,32 +1040,107 @@ defmodule SymphonyElixir.Runtime.Droid do
   defp question_text(%{"prompt" => prompt}) when is_binary(prompt), do: prompt
   defp question_text(_question), do: "Operator input requested"
 
-  defp request_permission_decision(payload) do
+  defp request_permission_decision(payload, state) do
     proceed_option = permission_proceed_once_option(payload)
+    exit_spec_mode? = planning_spec_state?(state) and exit_spec_mode_structured_output(payload) != nil
     routine? = low_or_medium_permission_request?(payload)
 
     selected_option =
       cond do
+        exit_spec_mode? and is_binary(proceed_option) -> proceed_option
         routine? and is_binary(proceed_option) -> proceed_option
         true -> "cancel"
       end
 
-    if selected_option == "cancel" do
-      %{
-        selected_option: selected_option,
-        comment: @permission_never_comment,
-        event: :permission_auto_denied,
-        reason: if(routine?, do: :routine_permission_without_proceed_option, else: :beyond_high_or_unknown)
-      }
-    else
-      %{
-        selected_option: selected_option,
-        comment: @permission_routine_comment,
-        event: :permission_auto_proceeded,
-        reason: :low_or_medium_impact
-      }
+    cond do
+      selected_option == "cancel" ->
+        %{
+          selected_option: selected_option,
+          comment: @permission_never_comment,
+          event: :permission_auto_denied,
+          reason: permission_denial_reason(payload, state, routine?)
+        }
+
+      exit_spec_mode? ->
+        %{
+          selected_option: selected_option,
+          comment: @permission_exit_spec_mode_comment,
+          event: :permission_auto_proceeded,
+          reason: :exit_spec_mode_approved
+        }
+
+      true ->
+        %{
+          selected_option: selected_option,
+          comment: @permission_routine_comment,
+          event: :permission_auto_proceeded,
+          reason: :low_or_medium_impact
+        }
     end
   end
+
+  defp permission_denial_reason(payload, state, routine?) do
+    cond do
+      planning_spec_state?(state) and exit_spec_mode_permission?(payload) ->
+        :exit_spec_mode_missing_plan_or_proceed_option
+
+      routine? ->
+        :routine_permission_without_proceed_option
+
+      true ->
+        :beyond_high_or_unknown
+    end
+  end
+
+  defp planning_spec_state?(%{planning_spec_path: true}), do: true
+  defp planning_spec_state?(_state), do: false
+
+  defp maybe_put_exitspecmode_structured_output(state, payload, %{reason: :exit_spec_mode_approved}) do
+    case exit_spec_mode_structured_output(payload) do
+      output when is_map(output) -> %{state | structured_output: output}
+      nil -> state
+    end
+  end
+
+  defp maybe_put_exitspecmode_structured_output(state, _payload, _decision), do: state
+
+  defp exit_spec_mode_structured_output(payload) do
+    with input when is_map(input) <- exit_spec_mode_input(payload),
+         title when is_binary(title) <- first_string(input, ["title"]),
+         plan when is_binary(plan) <- first_string(input, ["plan"]) do
+      %{
+        "title" => title,
+        "plan" => plan,
+        "summary" => title
+      }
+    else
+      _ -> nil
+    end
+  end
+
+  defp exit_spec_mode_input(payload) do
+    with tool_use when is_map(tool_use) <- exit_spec_mode_tool_use(payload),
+         tool_use_payload when is_map(tool_use_payload) <- permission_tool_use_payload(tool_use),
+         input when is_map(input) <- Map.get(tool_use_payload, "input") || Map.get(tool_use_payload, :input) do
+      input
+    else
+      _ -> nil
+    end
+  end
+
+  defp exit_spec_mode_permission?(payload), do: exit_spec_mode_tool_use(payload) != nil
+
+  defp exit_spec_mode_tool_use(payload) do
+    payload
+    |> permission_tool_uses()
+    |> Enum.find(&(permission_tool_name(&1) == "ExitSpecMode"))
+  end
+
+  defp permission_tool_use_payload(%{"toolUse" => tool_use}) when is_map(tool_use), do: tool_use
+  defp permission_tool_use_payload(%{"tool_use" => tool_use}) when is_map(tool_use), do: tool_use
+  defp permission_tool_use_payload(%{toolUse: tool_use}) when is_map(tool_use), do: tool_use
+  defp permission_tool_use_payload(%{tool_use: tool_use}) when is_map(tool_use), do: tool_use
+  defp permission_tool_use_payload(tool_use) when is_map(tool_use), do: tool_use
 
   defp log_permission_decision(%{selected_option: "cancel", reason: reason}, payload, metadata) do
     Logger.warning(

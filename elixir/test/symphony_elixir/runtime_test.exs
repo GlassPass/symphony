@@ -317,6 +317,7 @@ defmodule SymphonyElixir.RuntimeTest do
       printf 'CWD:%s\\n' "$PWD" >> "#{droid_trace_file}"
       saw_routine_permission=0
       saw_beyond_permission=0
+      saw_exitspecmode_permission=0
       saw_ask=0
 
       reject_bare_frame() {
@@ -373,6 +374,7 @@ defmodule SymphonyElixir.RuntimeTest do
             printf '%s\\n' '{"jsonrpc":"2.0","method":"droid.session_notification","params":{"sessionId":"droid-plan-session","notification":{"type":"assistant_text_delta","messageId":"msg-1","blockIndex":0,"textDelta":"Planning summary"}}}'
             printf '%s\\n' '{"jsonrpc":"2.0","method":"droid.request_permission","id":"permission-routine","params":{"toolUses":[{"toolUse":{"type":"tool_use","id":"tool-routine","name":"exec","input":{"command":"git log --oneline -5"}},"confirmationType":"exec","details":{"type":"exec","fullCommand":"git log --oneline -5","command":"git log --oneline -5","impactLevel":"low"}}],"options":[{"id":"proceed_once","label":"Allow once"},{"id":"cancel","label":"Cancel"}]}}'
             printf '%s\\n' '{"jsonrpc":"2.0","method":"droid.request_permission","id":"permission-beyond","params":{"toolUses":[{"toolUse":{"type":"tool_use","id":"tool-beyond","name":"exec","input":{"command":"rm -rf build-output"}},"confirmationType":"exec","details":{"type":"exec","fullCommand":"rm -rf build-output","command":"rm -rf build-output"}}],"options":[{"id":"proceed_once","label":"Allow once"},{"id":"cancel","label":"Cancel"}]}}'
+            printf '%s\\n' '{"jsonrpc":"2.0","method":"droid.request_permission","id":"permission-exitspecmode","params":{"toolUses":[{"toolUse":{"type":"tool_use","id":"tool-exitspecmode","name":"ExitSpecMode","input":{"title":"GlassPass planning spec","plan":"## Understanding\\nCapture the approved plan before leaving spec mode.\\n\\n## Validation Plan\\nRun the scoped runtime test."}}}],"options":[{"id":"proceed_once","label":"Approve plan"},{"id":"cancel","label":"Request changes"}]}}'
             printf '%s\\n' '{"jsonrpc":"2.0","method":"droid.ask_user","id":"ask-1","params":{"toolCallId":"ask-tool-1","questions":[{"index":1,"topic":"Approach","question":"Which approach should I use?","options":["A","B"]}]}}'
             ;;
           *permission-routine*)
@@ -380,6 +382,9 @@ defmodule SymphonyElixir.RuntimeTest do
             ;;
           *permission-beyond*)
             saw_beyond_permission=1
+            ;;
+          *permission-exitspecmode*)
+            saw_exitspecmode_permission=1
             ;;
           *ask-1*)
             saw_ask=1
@@ -390,9 +395,10 @@ defmodule SymphonyElixir.RuntimeTest do
             ;;
         esac
 
-        if [ "$saw_routine_permission" = "1" ] && [ "$saw_beyond_permission" = "1" ] && [ "$saw_ask" = "1" ]; then
+        if [ "$saw_routine_permission" = "1" ] && [ "$saw_beyond_permission" = "1" ] && [ "$saw_exitspecmode_permission" = "1" ] && [ "$saw_ask" = "1" ]; then
           saw_routine_permission=done
           saw_beyond_permission=done
+          saw_exitspecmode_permission=done
           saw_ask=done
           printf '%s\\n' '{"jsonrpc":"2.0","method":"droid.session_notification","params":{"sessionId":"droid-plan-session","notification":{"type":"agent_turn_completed","reason":"end_of_turn","tokenUsage":{"inputTokens":4,"outputTokens":5,"cacheCreationTokens":0,"cacheReadTokens":0,"thinkingTokens":0}}}}'
         fi
@@ -451,6 +457,12 @@ defmodule SymphonyElixir.RuntimeTest do
       assert result.status == "completed"
       assert result.summary =~ "Planning summary"
 
+      assert result.result == %{
+               "plan" => "## Understanding\nCapture the approved plan before leaving spec mode.\n\n## Validation Plan\nRun the scoped runtime test.",
+               "summary" => "GlassPass planning spec",
+               "title" => "GlassPass planning spec"
+             }
+
       trace = File.read!(droid_trace_file)
       assert trace =~ "ARGV:exec --cwd "
       assert trace =~ "--input-format stream-jsonrpc"
@@ -470,6 +482,7 @@ defmodule SymphonyElixir.RuntimeTest do
       add_user_frame = Enum.find(frames, &(&1["method"] == "droid.add_user_message"))
       routine_permission_frame = Enum.find(frames, &(&1["id"] == "permission-routine"))
       beyond_permission_frame = Enum.find(frames, &(&1["id"] == "permission-beyond"))
+      exitspecmode_permission_frame = Enum.find(frames, &(&1["id"] == "permission-exitspecmode"))
       ask_user_frame = Enum.find(frames, &(&1["id"] == "ask-1"))
       close_frame = Enum.find(frames, &(&1["method"] == "droid.close_session"))
 
@@ -482,7 +495,7 @@ defmodule SymphonyElixir.RuntimeTest do
                } = frame
       end)
 
-      Enum.each([routine_permission_frame, beyond_permission_frame, ask_user_frame], fn frame ->
+      Enum.each([routine_permission_frame, beyond_permission_frame, exitspecmode_permission_frame, ask_user_frame], fn frame ->
         assert %{
                  "jsonrpc" => "2.0",
                  "type" => "response",
@@ -509,6 +522,9 @@ defmodule SymphonyElixir.RuntimeTest do
       assert get_in(routine_permission_frame, ["result", "comment"]) =~ "autonomyLevel=high"
 
       assert get_in(beyond_permission_frame, ["result", "selectedOption"]) == "cancel"
+
+      assert get_in(exitspecmode_permission_frame, ["result", "selectedOption"]) == "proceed_once"
+      assert get_in(exitspecmode_permission_frame, ["result", "comment"]) =~ "ExitSpecMode"
 
       assert [%{"answer" => canned_answer, "index" => 1, "question" => "Which approach should I use?"}] =
                get_in(ask_user_frame, ["result", "answers"])
@@ -539,6 +555,29 @@ defmodule SymphonyElixir.RuntimeTest do
                          event: :permission_auto_denied,
                          decision: "cancel",
                          reason: :beyond_high_or_unknown
+                       }}
+
+      assert_received {:droid_update,
+                       %{
+                         event: :permission_auto_proceeded,
+                         decision: "proceed_once",
+                         reason: :exit_spec_mode_approved
+                       }}
+
+      assert_received {:droid_update,
+                       %{
+                         event: :turn_completed,
+                         structured_output: %{
+                           "plan" => "## Understanding\nCapture the approved plan before leaving spec mode.\n\n## Validation Plan\nRun the scoped runtime test.",
+                           "summary" => "GlassPass planning spec",
+                           "title" => "GlassPass planning spec"
+                         }
+                       }}
+
+      refute_received {:droid_update,
+                       %{
+                         event: :turn_failed,
+                         reason: {:droid_jsonrpc_idle_without_completion, _reason}
                        }}
     after
       File.rm_rf(test_root)
