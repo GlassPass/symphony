@@ -129,6 +129,7 @@ defmodule SymphonyElixir.TestSupport do
           droid_worker_model: nil,
           droid_validator_model: nil,
           droid_spec_model: nil,
+          droid_plan_approval: nil,
           hook_after_create: nil,
           hook_before_run: nil,
           hook_after_run: nil,
@@ -181,6 +182,7 @@ defmodule SymphonyElixir.TestSupport do
     droid_worker_model = Keyword.get(config, :droid_worker_model)
     droid_validator_model = Keyword.get(config, :droid_validator_model)
     droid_spec_model = Keyword.get(config, :droid_spec_model)
+    droid_plan_approval = Keyword.get(config, :droid_plan_approval)
     hook_after_create = Keyword.get(config, :hook_after_create)
     hook_before_run = Keyword.get(config, :hook_before_run)
     hook_after_run = Keyword.get(config, :hook_after_run)
@@ -236,7 +238,8 @@ defmodule SymphonyElixir.TestSupport do
           mission: droid_mission,
           worker_model: droid_worker_model,
           validator_model: droid_validator_model,
-          spec_model: droid_spec_model
+          spec_model: droid_spec_model,
+          plan_approval: droid_plan_approval
         }),
         hooks_yaml(hook_after_create, hook_before_run, hook_after_run, hook_before_remove, hook_timeout_ms),
         observability_yaml(observability_enabled, observability_refresh_ms, observability_render_interval_ms),
@@ -325,7 +328,8 @@ defmodule SymphonyElixir.TestSupport do
       "  mission: #{yaml_value(config.mission)}",
       config.worker_model && "  worker_model: #{yaml_value(config.worker_model)}",
       config.validator_model && "  validator_model: #{yaml_value(config.validator_model)}",
-      config.spec_model && "  spec_model: #{yaml_value(config.spec_model)}"
+      config.spec_model && "  spec_model: #{yaml_value(config.spec_model)}",
+      config.plan_approval && "  plan_approval: #{yaml_value(config.plan_approval)}"
     ]
     |> Enum.reject(&(&1 in [nil, false]))
     |> Enum.join("\n")

@@ -741,6 +741,123 @@ defmodule SymphonyElixir.RuntimeTest do
     end
   end
 
+  test "droid planning ExitSpecMode parks plan approval in human mode without answering" do
+    test_root =
+      Path.join(
+        System.tmp_dir!(),
+        "symphony-elixir-runtime-droid-plan-approval-park-#{System.unique_integer([:positive])}"
+      )
+
+    previous_path = System.get_env("PATH")
+    on_exit(fn -> restore_env("PATH", previous_path) end)
+
+    try do
+      workspace_root = Path.join(test_root, "workspaces")
+      workspace = Path.join(workspace_root, "MT-DROID-PLAN-PARK")
+      droid_binary = Path.join(test_root, "droid")
+      droid_trace_file = Path.join(test_root, "droid-plan-approval-park.trace")
+      phase_result_path = Path.join([workspace, ".symphony", "phase-result.json"])
+      default_model = "custom:CLIProxyAPI-Codex-GPT-5.5-0"
+      spec_model = "custom:CLIProxyAPI-Claude-Opus-4.8-0"
+
+      File.mkdir_p!(workspace)
+      System.put_env("PATH", test_root <> ":" <> (previous_path || ""))
+
+      File.write!(droid_binary, """
+      #!/usr/bin/env bash
+      printf 'ARGV:%s\\n' "$*" >> "#{droid_trace_file}"
+
+      while IFS= read -r line; do
+        printf 'STDIN:%s\\n' "$line" >> "#{droid_trace_file}"
+
+        case "$line" in
+          *droid.initialize_session*)
+            printf '%s\\n' '{"jsonrpc":"2.0","id":"symphony-droid-init","result":{"sessionId":"droid-plan-approval-session","session":{"messages":[]},"settings":{"interactionMode":"spec"}}}'
+            ;;
+          *droid.add_user_message*)
+            printf '%s\\n' '{"jsonrpc":"2.0","id":"symphony-droid-add-user-message","result":{"queued":true}}'
+            printf '%s\\n' '{"jsonrpc":"2.0","method":"droid.request_permission","id":"permission-plan-approval","params":{"toolUses":[{"toolUse":{"type":"tool_use","id":"tool-plan-approval","name":"ExitSpecMode","input":{"title":"Reviewable planning spec","plan":"## Understanding\\nPark this plan for human approval.\\n\\n## Validation Plan\\nRun the M2 runtime tests."}}}],"options":[{"id":"proceed_once","label":"Approve plan"},{"id":"cancel","label":"Request changes"}]}}'
+            ;;
+          *permission-plan-approval*)
+            printf 'PLAN_APPROVAL_RESPONSE_SHOULD_NOT_BE_SENT:%s\\n' "$line" >> "#{droid_trace_file}"
+            exit 25
+            ;;
+          *droid.close_session*)
+            printf '%s\\n' '{"jsonrpc":"2.0","id":"symphony-droid-close-session","result":{"success":true}}'
+            exit 0
+            ;;
+        esac
+      done
+      """)
+
+      File.chmod!(droid_binary, 0o755)
+
+      write_workflow_file!(Workflow.workflow_file_path(),
+        runtime_adapter: "droid",
+        workspace_root: workspace_root,
+        droid_command: "droid",
+        droid_model: default_model,
+        droid_spec_model: spec_model,
+        droid_plan_approval: "human",
+        droid_turn_timeout_ms: 5_000,
+        droid_read_timeout_ms: 20,
+        droid_stall_timeout_ms: 100
+      )
+
+      issue = %Issue{
+        id: "issue-runtime-droid-plan-approval-park",
+        identifier: "MT-DROID-PLAN-PARK",
+        title: "Runtime Droid plan approval park",
+        description: "Use Droid planning adapter",
+        state: "Planning",
+        assigned_to_worker: true
+      }
+
+      assert {:ok, session} = Runtime.start_session(workspace)
+
+      assert {:ok, result} =
+               Runtime.run_turn(session, "produce a human-reviewable plan", issue, on_message: fn update -> send(self(), {:droid_update, update}) end)
+
+      assert result.status == "needs_input"
+      assert result.planning_spec_parked == true
+      assert result.session_id == "droid-plan-approval-session"
+
+      trace = File.read!(droid_trace_file)
+      refute trace =~ "PLAN_APPROVAL_RESPONSE_SHOULD_NOT_BE_SENT"
+
+      frames = jsonrpc_stdin_frames(trace)
+      refute Enum.any?(frames, &(&1["id"] == "permission-plan-approval"))
+      close_frame = Enum.find(frames, &(&1["method"] == "droid.close_session"))
+      assert %{"type" => "request", "factoryApiVersion" => "1.0.0"} = close_frame
+
+      assert %{
+               "phase" => "planning",
+               "outcome" => "needs_input",
+               "kind" => "plan_approval",
+               "contract" => "symphony_droid_parked_result_v1",
+               "summary" => "Reviewable planning spec",
+               "title" => "Reviewable planning spec",
+               "plan" => "## Understanding\nPark this plan for human approval.\n\n## Validation Plan\nRun the M2 runtime tests.",
+               "workpad" => "## Understanding\nPark this plan for human approval.\n\n## Validation Plan\nRun the M2 runtime tests.",
+               "question" => question,
+               "options" => ["Accept", "Request changes"],
+               "session_id" => "droid-plan-approval-session",
+               "droid_session_id" => "droid-plan-approval-session"
+             } = phase_result_path |> File.read!() |> Jason.decode!()
+
+      assert question =~ "Reviewable planning spec"
+
+      assert_received {:droid_update,
+                       %{
+                         event: :permission_parked_for_human,
+                         kind: "plan_approval",
+                         session_id: "droid-plan-approval-session"
+                       }}
+    after
+      File.rm_rf(test_root)
+    end
+  end
+
   test "droid planning resume loads parked session before adding human answer" do
     test_root =
       Path.join(
@@ -869,6 +986,260 @@ defmodule SymphonyElixir.RuntimeTest do
       close_index = Enum.find_index(frames, &(&1["method"] == "droid.close_session"))
       assert load_index < add_user_index
       assert add_user_index < close_index
+    after
+      File.rm_rf(test_root)
+    end
+  end
+
+  test "droid planning plan approval accept resumes same session and approves fresh ExitSpecMode" do
+    test_root =
+      Path.join(
+        System.tmp_dir!(),
+        "symphony-elixir-runtime-droid-plan-approval-accept-#{System.unique_integer([:positive])}"
+      )
+
+    previous_path = System.get_env("PATH")
+    on_exit(fn -> restore_env("PATH", previous_path) end)
+
+    try do
+      workspace_root = Path.join(test_root, "workspaces")
+      workspace = Path.join(workspace_root, "MT-DROID-PLAN-ACCEPT")
+      droid_binary = Path.join(test_root, "droid")
+      droid_trace_file = Path.join(test_root, "droid-plan-approval-accept.trace")
+      phase_result_path = Path.join([workspace, ".symphony", "phase-result.json"])
+      default_model = "custom:CLIProxyAPI-Codex-GPT-5.5-0"
+      spec_model = "custom:CLIProxyAPI-Claude-Opus-4.8-0"
+
+      File.mkdir_p!(workspace)
+      System.put_env("PATH", test_root <> ":" <> (previous_path || ""))
+
+      File.write!(droid_binary, """
+      #!/usr/bin/env bash
+      printf 'ARGV:%s\\n' "$*" >> "#{droid_trace_file}"
+
+      while IFS= read -r line; do
+        printf 'STDIN:%s\\n' "$line" >> "#{droid_trace_file}"
+
+        case "$line" in
+          *droid.initialize_session*)
+            printf 'UNEXPECTED_INITIALIZE_SESSION\\n' >> "#{droid_trace_file}"
+            exit 26
+            ;;
+          *droid.load_session*)
+            if IFS= read -r -t 1 early_line; then
+              printf 'STDIN:%s\\n' "$early_line" >> "#{droid_trace_file}"
+              case "$early_line" in
+                *droid.add_user_message*)
+                  printf 'ORDER:add_user_message_before_load_response\\n' >> "#{droid_trace_file}"
+                  exit 27
+                  ;;
+              esac
+            fi
+            printf '%s\\n' '{"jsonrpc":"2.0","id":"symphony-droid-load-session","result":{"sessionId":"droid-plan-approval-session","session":{"messages":[]},"settings":{"interactionMode":"spec"}}}'
+            ;;
+          *droid.add_user_message*)
+            printf '%s\\n' '{"jsonrpc":"2.0","id":"symphony-droid-add-user-message","result":{"queued":true}}'
+            printf '%s\\n' '{"jsonrpc":"2.0","method":"droid.request_permission","id":"permission-plan-approval-fresh","params":{"toolUses":[{"toolUse":{"type":"tool_use","id":"tool-plan-fresh","name":"ExitSpecMode","input":{"title":"Accepted planning spec","plan":"## Understanding\\nThe human accepted the previously parked plan."}}}],"options":[{"id":"proceed_once","label":"Approve plan"},{"id":"cancel","label":"Request changes"}]}}'
+            ;;
+          *permission-plan-approval-fresh*)
+            printf 'FRESH_EXITSPECMODE_RESPONSE:%s\\n' "$line" >> "#{droid_trace_file}"
+            ;;
+          *droid.close_session*)
+            printf '%s\\n' '{"jsonrpc":"2.0","id":"symphony-droid-close-session","result":{"success":true}}'
+            exit 0
+            ;;
+        esac
+      done
+      """)
+
+      File.chmod!(droid_binary, 0o755)
+
+      write_workflow_file!(Workflow.workflow_file_path(),
+        runtime_adapter: "droid",
+        workspace_root: workspace_root,
+        droid_command: "droid",
+        droid_model: default_model,
+        droid_spec_model: spec_model,
+        droid_plan_approval: "human",
+        droid_turn_timeout_ms: 5_000,
+        droid_read_timeout_ms: 20,
+        droid_stall_timeout_ms: 100
+      )
+
+      resume_marker = """
+      <!-- symphony:droid-parked-resume
+      {"kind":"plan_approval","session_id":"droid-plan-approval-session","decision":"accept","answer":"the previously proposed plan is approved as-is; call ExitSpecMode now"}
+      -->
+      """
+
+      issue = %Issue{
+        id: "issue-runtime-droid-plan-approval-accept",
+        identifier: "MT-DROID-PLAN-ACCEPT",
+        title: "Runtime Droid plan approval accept",
+        description: "Human accepted the parked plan.\n\n#{resume_marker}",
+        state: "Planning",
+        assigned_to_worker: true
+      }
+
+      assert {:ok, session} = Runtime.start_session(workspace)
+
+      assert {:ok, result} =
+               Runtime.run_turn(session, "this prompt should not be sent on plan accept", issue, on_message: fn update -> send(self(), {:droid_update, update}) end)
+
+      assert result.status == "completed"
+      assert result.planning_spec_complete == true
+      assert result.session_id == "droid-plan-approval-session"
+
+      trace = File.read!(droid_trace_file)
+      refute trace =~ "UNEXPECTED_INITIALIZE_SESSION"
+      refute trace =~ "ORDER:add_user_message_before_load_response"
+
+      frames = jsonrpc_stdin_frames(trace)
+      load_frame = Enum.find(frames, &(&1["method"] == "droid.load_session"))
+      add_user_frame = Enum.find(frames, &(&1["method"] == "droid.add_user_message"))
+      permission_frame = Enum.find(frames, &(&1["id"] == "permission-plan-approval-fresh"))
+      close_frame = Enum.find(frames, &(&1["method"] == "droid.close_session"))
+
+      Enum.each([load_frame, add_user_frame, permission_frame, close_frame], fn frame ->
+        assert %{
+                 "jsonrpc" => "2.0",
+                 "factoryApiVersion" => "1.0.0",
+                 "factoryProtocolVersion" => "1.86.0"
+               } = frame
+      end)
+
+      assert get_in(load_frame, ["params", "sessionId"]) == "droid-plan-approval-session"
+      assert get_in(add_user_frame, ["params", "text"]) == "the previously proposed plan is approved as-is; call ExitSpecMode now"
+      assert get_in(permission_frame, ["result", "selectedOption"]) == "proceed_once"
+
+      load_index = Enum.find_index(frames, &(&1["method"] == "droid.load_session"))
+      add_user_index = Enum.find_index(frames, &(&1["method"] == "droid.add_user_message"))
+      permission_index = Enum.find_index(frames, &(&1["id"] == "permission-plan-approval-fresh"))
+      close_index = Enum.find_index(frames, &(&1["method"] == "droid.close_session"))
+      assert load_index < add_user_index
+      assert add_user_index < permission_index
+      assert permission_index < close_index
+
+      assert %{
+               "phase" => "planning",
+               "outcome" => "complete",
+               "summary" => "Accepted planning spec",
+               "plan" => "## Understanding\nThe human accepted the previously parked plan.",
+               "workpad" => "## Understanding\nThe human accepted the previously parked plan."
+             } = phase_result_path |> File.read!() |> Jason.decode!()
+    after
+      File.rm_rf(test_root)
+    end
+  end
+
+  test "droid planning plan approval changes resume refines and re-parks the new plan" do
+    test_root =
+      Path.join(
+        System.tmp_dir!(),
+        "symphony-elixir-runtime-droid-plan-approval-changes-#{System.unique_integer([:positive])}"
+      )
+
+    previous_path = System.get_env("PATH")
+    on_exit(fn -> restore_env("PATH", previous_path) end)
+
+    try do
+      workspace_root = Path.join(test_root, "workspaces")
+      workspace = Path.join(workspace_root, "MT-DROID-PLAN-CHANGES")
+      droid_binary = Path.join(test_root, "droid")
+      droid_trace_file = Path.join(test_root, "droid-plan-approval-changes.trace")
+      phase_result_path = Path.join([workspace, ".symphony", "phase-result.json"])
+      default_model = "custom:CLIProxyAPI-Codex-GPT-5.5-0"
+      spec_model = "custom:CLIProxyAPI-Claude-Opus-4.8-0"
+
+      File.mkdir_p!(workspace)
+      System.put_env("PATH", test_root <> ":" <> (previous_path || ""))
+
+      File.write!(droid_binary, """
+      #!/usr/bin/env bash
+      printf 'ARGV:%s\\n' "$*" >> "#{droid_trace_file}"
+
+      while IFS= read -r line; do
+        printf 'STDIN:%s\\n' "$line" >> "#{droid_trace_file}"
+
+        case "$line" in
+          *droid.load_session*)
+            printf '%s\\n' '{"jsonrpc":"2.0","id":"symphony-droid-load-session","result":{"sessionId":"droid-plan-approval-session","session":{"messages":[]},"settings":{"interactionMode":"spec"}}}'
+            ;;
+          *droid.add_user_message*)
+            printf '%s\\n' '{"jsonrpc":"2.0","id":"symphony-droid-add-user-message","result":{"queued":true}}'
+            printf '%s\\n' '{"jsonrpc":"2.0","method":"droid.request_permission","id":"permission-refined-plan","params":{"toolUses":[{"toolUse":{"type":"tool_use","id":"tool-refined","name":"ExitSpecMode","input":{"title":"Refined planning spec","plan":"## Understanding\\nThe plan now uses Postgres instead of MySQL."}}}],"options":[{"id":"proceed_once","label":"Approve plan"},{"id":"cancel","label":"Request changes"}]}}'
+            ;;
+          *permission-refined-plan*)
+            printf 'REFINED_PLAN_RESPONSE_SHOULD_NOT_BE_SENT:%s\\n' "$line" >> "#{droid_trace_file}"
+            exit 28
+            ;;
+          *droid.close_session*)
+            printf '%s\\n' '{"jsonrpc":"2.0","id":"symphony-droid-close-session","result":{"success":true}}'
+            exit 0
+            ;;
+        esac
+      done
+      """)
+
+      File.chmod!(droid_binary, 0o755)
+
+      write_workflow_file!(Workflow.workflow_file_path(),
+        runtime_adapter: "droid",
+        workspace_root: workspace_root,
+        droid_command: "droid",
+        droid_model: default_model,
+        droid_spec_model: spec_model,
+        droid_plan_approval: "human",
+        droid_turn_timeout_ms: 5_000,
+        droid_read_timeout_ms: 20,
+        droid_stall_timeout_ms: 100
+      )
+
+      resume_marker = """
+      <!-- symphony:droid-parked-resume
+      {"kind":"plan_approval","session_id":"droid-plan-approval-session","decision":"changes","answer":"Please use Postgres instead of MySQL."}
+      -->
+      """
+
+      issue = %Issue{
+        id: "issue-runtime-droid-plan-approval-changes",
+        identifier: "MT-DROID-PLAN-CHANGES",
+        title: "Runtime Droid plan approval changes",
+        description: "Human requested changes on the parked plan.\n\n#{resume_marker}",
+        state: "Planning",
+        assigned_to_worker: true
+      }
+
+      assert {:ok, session} = Runtime.start_session(workspace)
+
+      assert {:ok, result} =
+               Runtime.run_turn(session, "this prompt should not be sent on plan changes", issue, on_message: fn update -> send(self(), {:droid_update, update}) end)
+
+      assert result.status == "needs_input"
+      assert result.planning_spec_parked == true
+      assert result.session_id == "droid-plan-approval-session"
+
+      trace = File.read!(droid_trace_file)
+      refute trace =~ "REFINED_PLAN_RESPONSE_SHOULD_NOT_BE_SENT"
+
+      frames = jsonrpc_stdin_frames(trace)
+      load_frame = Enum.find(frames, &(&1["method"] == "droid.load_session"))
+      add_user_frame = Enum.find(frames, &(&1["method"] == "droid.add_user_message"))
+      refute Enum.any?(frames, &(&1["id"] == "permission-refined-plan"))
+
+      assert get_in(load_frame, ["params", "sessionId"]) == "droid-plan-approval-session"
+      assert get_in(add_user_frame, ["params", "text"]) == "Please use Postgres instead of MySQL."
+
+      assert %{
+               "phase" => "planning",
+               "outcome" => "needs_input",
+               "kind" => "plan_approval",
+               "summary" => "Refined planning spec",
+               "title" => "Refined planning spec",
+               "plan" => "## Understanding\nThe plan now uses Postgres instead of MySQL.",
+               "options" => ["Accept", "Request changes"],
+               "session_id" => "droid-plan-approval-session"
+             } = phase_result_path |> File.read!() |> Jason.decode!()
     after
       File.rm_rf(test_root)
     end

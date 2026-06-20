@@ -837,6 +837,7 @@ defmodule SymphonyElixir.WorkspaceAndConfigTest do
     assert config.droid.worker_model == "custom:CLIProxyAPI-Codex-GPT-5.5-0"
     assert config.droid.validator_model == "custom:CLIProxyAPI-Codex-GPT-5.5-0"
     assert config.droid.spec_model == "custom:CLIProxyAPI-Codex-GPT-5.5-0"
+    assert config.droid.plan_approval == "auto"
     assert config.droid.auto == "medium"
     assert config.droid.turn_timeout_ms == 3_600_000
     assert config.droid.read_timeout_ms == 5_000
@@ -848,6 +849,7 @@ defmodule SymphonyElixir.WorkspaceAndConfigTest do
       droid_worker_model: "custom:CLIProxyAPI-Codex-GPT-5.5-0",
       droid_validator_model: "custom:CLIProxyAPI-Codex-GPT-5.5-0",
       droid_spec_model: "custom:CLIProxyAPI-Codex-GPT-5.5-0",
+      droid_plan_approval: "HUMAN",
       droid_auto: "HIGH",
       droid_turn_timeout_ms: 12_345,
       droid_read_timeout_ms: 234,
@@ -860,6 +862,7 @@ defmodule SymphonyElixir.WorkspaceAndConfigTest do
     assert droid_runtime.worker_model == "custom:CLIProxyAPI-Codex-GPT-5.5-0"
     assert droid_runtime.validator_model == "custom:CLIProxyAPI-Codex-GPT-5.5-0"
     assert droid_runtime.spec_model == "custom:CLIProxyAPI-Codex-GPT-5.5-0"
+    assert droid_runtime.plan_approval == "human"
     assert droid_runtime.auto == "high"
     assert droid_runtime.turn_timeout_ms == 12_345
     assert droid_runtime.read_timeout_ms == 234
@@ -882,6 +885,14 @@ defmodule SymphonyElixir.WorkspaceAndConfigTest do
 
     assert {:error, {:invalid_workflow_config, message}} = Config.validate!()
     assert message =~ "droid.auto"
+
+    write_workflow_file!(Workflow.workflow_file_path(),
+      runtime_adapter: "droid",
+      droid_plan_approval: "committee"
+    )
+
+    assert {:error, {:invalid_workflow_config, message}} = Config.validate!()
+    assert message =~ "droid.plan_approval"
 
     write_workflow_file!(Workflow.workflow_file_path(),
       codex_command: "codex --config 'model=\"gpt-5.5\"' app-server"

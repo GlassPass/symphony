@@ -308,6 +308,7 @@ defmodule SymphonyElixir.Config.Schema do
     @primary_key false
     @default_model "custom:CLIProxyAPI-Codex-GPT-5.5-0"
     @valid_auto_levels ["low", "medium", "high"]
+    @valid_plan_approval_modes ["auto", "human"]
 
     embedded_schema do
       field(:command, :string, default: "droid")
@@ -320,6 +321,7 @@ defmodule SymphonyElixir.Config.Schema do
       field(:worker_model, :string)
       field(:validator_model, :string)
       field(:spec_model, :string)
+      field(:plan_approval, :string, default: "auto")
     end
 
     @spec changeset(%__MODULE__{}, map()) :: Ecto.Changeset.t()
@@ -337,13 +339,16 @@ defmodule SymphonyElixir.Config.Schema do
           :mission,
           :worker_model,
           :validator_model,
-          :spec_model
+          :spec_model,
+          :plan_approval
         ],
         empty_values: []
       )
       |> normalize_auto()
+      |> normalize_plan_approval()
       |> validate_required([:command, :model, :auto])
       |> validate_inclusion(:auto, @valid_auto_levels)
+      |> validate_inclusion(:plan_approval, @valid_plan_approval_modes)
       |> validate_number(:turn_timeout_ms, greater_than: 0)
       |> validate_number(:read_timeout_ms, greater_than: 0)
       |> validate_number(:stall_timeout_ms, greater_than_or_equal_to: 0)
@@ -362,6 +367,18 @@ defmodule SymphonyElixir.Config.Schema do
 
         auto ->
           auto
+      end)
+    end
+
+    defp normalize_plan_approval(changeset) do
+      update_change(changeset, :plan_approval, fn
+        mode when is_binary(mode) ->
+          mode
+          |> String.trim()
+          |> String.downcase()
+
+        mode ->
+          mode
       end)
     end
 

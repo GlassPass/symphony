@@ -27,8 +27,10 @@ defmodule SymphonyElixir.Runtime.Droid do
   @permission_never_comment "Symphony is running unattended with approval_policy: never, so this permission request was denied."
   @permission_routine_comment "Symphony initialized Planning with autonomyLevel=high; this residual low/medium permission request was approved once."
   @permission_exit_spec_mode_comment "Approved ExitSpecMode for this non-interactive Planning spec turn after capturing the plan."
+  @permission_exit_spec_mode_human_approved_comment "Human approved this parked Planning spec; approving the fresh ExitSpecMode after capturing the plan."
   @permission_human_approved_comment "Human approved this parked beyond-high permission; proceeding once."
   @permission_human_denied_comment "Human denied this parked beyond-high permission request."
+  @plan_approval_accept_text "the previously proposed plan is approved as-is; call ExitSpecMode now"
 
   @type session :: %{
           required(:runtime_adapter) => String.t(),
@@ -150,7 +152,9 @@ defmodule SymphonyElixir.Runtime.Droid do
       idle_guard_started_at_ms: nil,
       idle_guard_reason: nil,
       planning_spec_path: true,
+      plan_approval: planning_plan_approval_mode(settings),
       planning_resume: resume,
+      plan_approval_resume_decision: plan_approval_resume_decision(resume),
       permission_resume_decision: permission_resume_decision(resume),
       parked_result: nil
     }
@@ -541,7 +545,7 @@ defmodule SymphonyElixir.Runtime.Droid do
               emit_message(on_message, :permission_parked_for_human, metadata, %{
                 payload: payload,
                 raw: line,
-                kind: "permission_escalation",
+                kind: Map.get(parked_result, "kind") || "permission_escalation",
                 session_id: Map.get(parked_result, "session_id"),
                 reason: decision.reason
               })
@@ -568,6 +572,7 @@ defmodule SymphonyElixir.Runtime.Droid do
           state =
             state
             |> maybe_consume_permission_resume_decision(decision)
+            |> maybe_consume_plan_approval_resume_decision(decision)
             |> then(fn state ->
               if decision.selected_option == "cancel" do
                 maybe_start_jsonrpc_idle_guard(state, :permission_denied)
@@ -576,7 +581,7 @@ defmodule SymphonyElixir.Runtime.Droid do
               end
             end)
 
-          if decision.reason == :exit_spec_mode_approved do
+          if decision.reason in [:exit_spec_mode_approved, :exit_spec_mode_human_approved] do
             {:terminal, state}
           else
             {:ok, state}
@@ -1480,14 +1485,19 @@ defmodule SymphonyElixir.Runtime.Droid do
 
   defp normalize_parked_resume(payload) when is_map(payload) do
     session_id = first_string(payload, ["session_id", "sessionId", "droid_session_id", "droidSessionId"])
-    answer = first_string(payload, ["answer", "reply", "message", "text"])
     kind = first_string(payload, ["kind"]) || "ask_user"
+    decision = plan_approval_resume_decision_from_payload(payload)
+
+    answer =
+      first_string(payload, ["answer", "reply", "message", "text"]) ||
+        plan_approval_default_answer(kind, decision)
 
     if is_binary(session_id) and is_binary(answer) do
       payload
       |> Map.put("kind", kind)
       |> Map.put("session_id", session_id)
       |> Map.put("answer", answer)
+      |> maybe_put("decision", decision && Atom.to_string(decision))
     end
   end
 
@@ -1495,6 +1505,40 @@ defmodule SymphonyElixir.Runtime.Droid do
 
   defp parked_resume_session_id(%{"session_id" => session_id}) when is_binary(session_id), do: session_id
   defp parked_resume_session_id(_resume), do: nil
+
+  defp plan_approval_resume_decision(%{"kind" => "plan_approval"} = resume) do
+    plan_approval_resume_decision_from_payload(resume) ||
+      resume |> first_string(["answer", "reply", "message", "text"]) |> plan_approval_resume_decision_from_text()
+  end
+
+  defp plan_approval_resume_decision(_resume), do: nil
+
+  defp plan_approval_resume_decision_from_payload(payload) when is_map(payload) do
+    payload
+    |> first_string(["decision", "selected_option", "selectedOption", "choice", "answer"])
+    |> plan_approval_resume_decision_from_text()
+  end
+
+  defp plan_approval_resume_decision_from_payload(_payload), do: nil
+
+  defp plan_approval_resume_decision_from_text(text) when is_binary(text) do
+    normalized =
+      text
+      |> String.trim()
+      |> String.downcase()
+      |> String.replace(~r/[_-]+/, " ")
+
+    cond do
+      normalized =~ ~r/\b(accept|accepted|approve|approved|yes)\b/ -> :accept
+      normalized =~ ~r/\b(request changes|changes|change|revise|refine|reject|rejected)\b/ -> :changes
+      true -> nil
+    end
+  end
+
+  defp plan_approval_resume_decision_from_text(_text), do: nil
+
+  defp plan_approval_default_answer("plan_approval", :accept), do: @plan_approval_accept_text
+  defp plan_approval_default_answer(_kind, _decision), do: nil
 
   defp permission_resume_decision(%{"kind" => "permission_escalation"} = resume) do
     resume
@@ -1553,6 +1597,40 @@ defmodule SymphonyElixir.Runtime.Droid do
   end
 
   defp permission_parked_result(payload, state) do
+    cond do
+      exit_spec_mode_permission?(payload) ->
+        plan_approval_parked_result(payload, state)
+
+      true ->
+        permission_escalation_parked_result(payload, state)
+    end
+  end
+
+  defp plan_approval_parked_result(payload, state) do
+    with {:ok, session_id} <- parked_session_id(state),
+         %{"title" => title, "plan" => plan, "summary" => summary} <- exit_spec_mode_structured_output(payload) do
+      {:ok,
+       parked_phase_result(%{
+         "kind" => "plan_approval",
+         "session_id" => session_id,
+         "summary" => summary,
+         "title" => title,
+         "plan" => plan,
+         "workpad" => plan,
+         "question" => "Review the Planning spec \"#{title}\". Accept it as-is or request changes.",
+         "options" => ["Accept", "Request changes"],
+         "plan_approval" => %{
+           "title" => title,
+           "plan" => plan
+         }
+       })}
+    else
+      {:error, reason} -> {:error, reason}
+      _ -> {:error, :droid_jsonrpc_missing_plan_for_approval}
+    end
+  end
+
+  defp permission_escalation_parked_result(payload, state) do
     with {:ok, session_id} <- parked_session_id(state) do
       tool_names = permission_tool_names(payload)
       commands = permission_commands(payload)
@@ -1659,11 +1737,15 @@ defmodule SymphonyElixir.Runtime.Droid do
   defp request_permission_decision(payload, state) do
     proceed_option = permission_proceed_once_option(payload)
     exit_spec_mode? = planning_spec_state?(state) and exit_spec_mode_structured_output(payload) != nil
+    human_plan_approval? = exit_spec_mode? and planning_plan_approval_human?(state)
+    plan_approval_decision = Map.get(state, :plan_approval_resume_decision)
     routine? = low_or_medium_permission_request?(payload)
     human_permission_decision = Map.get(state, :permission_resume_decision)
 
     selected_option =
       cond do
+        human_plan_approval? and plan_approval_decision != :accept -> "cancel"
+        human_plan_approval? and plan_approval_decision == :accept and is_binary(proceed_option) -> proceed_option
         exit_spec_mode? and is_binary(proceed_option) -> proceed_option
         routine? and is_binary(proceed_option) -> proceed_option
         human_permission_decision == :approve_once and is_binary(proceed_option) -> proceed_option
@@ -1671,6 +1753,14 @@ defmodule SymphonyElixir.Runtime.Droid do
       end
 
     cond do
+      human_plan_approval? and plan_approval_decision != :accept ->
+        %{
+          selected_option: selected_option,
+          comment: "Planning spec requires human approval in Linear.",
+          event: :permission_parked_for_human,
+          reason: :exit_spec_mode_plan_approval_required
+        }
+
       selected_option == "cancel" and human_permission_decision == :deny ->
         %{
           selected_option: selected_option,
@@ -1686,6 +1776,15 @@ defmodule SymphonyElixir.Runtime.Droid do
           comment: @permission_never_comment,
           event: :permission_auto_denied,
           reason: permission_denial_reason(payload, state, routine?)
+        }
+
+      human_plan_approval? and plan_approval_decision == :accept ->
+        %{
+          selected_option: selected_option,
+          comment: @permission_exit_spec_mode_human_approved_comment,
+          event: :permission_human_approved,
+          reason: :exit_spec_mode_human_approved,
+          consume_plan_approval_resume_decision: true
         }
 
       exit_spec_mode? ->
@@ -1719,6 +1818,10 @@ defmodule SymphonyElixir.Runtime.Droid do
     planning_spec_state?(state) and is_nil(Map.get(state, :permission_resume_decision))
   end
 
+  defp permission_should_park?(%{selected_option: "cancel", reason: :exit_spec_mode_plan_approval_required}, state) do
+    planning_spec_state?(state)
+  end
+
   defp permission_should_park?(_decision, _state), do: false
 
   defp maybe_consume_permission_resume_decision(state, %{consume_permission_resume_decision: true}) do
@@ -1726,6 +1829,12 @@ defmodule SymphonyElixir.Runtime.Droid do
   end
 
   defp maybe_consume_permission_resume_decision(state, _decision), do: state
+
+  defp maybe_consume_plan_approval_resume_decision(state, %{consume_plan_approval_resume_decision: true}) do
+    Map.put(state, :plan_approval_resume_decision, nil)
+  end
+
+  defp maybe_consume_plan_approval_resume_decision(state, _decision), do: state
 
   defp permission_denial_reason(payload, state, routine?) do
     cond do
@@ -1743,7 +1852,8 @@ defmodule SymphonyElixir.Runtime.Droid do
   defp planning_spec_state?(%{planning_spec_path: true}), do: true
   defp planning_spec_state?(_state), do: false
 
-  defp maybe_put_exitspecmode_structured_output(state, payload, %{reason: :exit_spec_mode_approved}) do
+  defp maybe_put_exitspecmode_structured_output(state, payload, %{reason: reason})
+       when reason in [:exit_spec_mode_approved, :exit_spec_mode_human_approved] do
     case exit_spec_mode_structured_output(payload) do
       output when is_map(output) -> %{state | structured_output: output}
       nil -> state
@@ -2176,6 +2286,18 @@ defmodule SymphonyElixir.Runtime.Droid do
 
   defp planning_spec_model(%{model: model}), do: model
   defp planning_spec_model(_settings), do: nil
+
+  defp planning_plan_approval_mode(%{plan_approval: mode}) when is_binary(mode) do
+    case String.downcase(String.trim(mode)) do
+      "human" -> "human"
+      _ -> "auto"
+    end
+  end
+
+  defp planning_plan_approval_mode(_settings), do: "auto"
+
+  defp planning_plan_approval_human?(%{plan_approval: "human"}), do: true
+  defp planning_plan_approval_human?(_state), do: false
 
   defp planning_state?("Planning"), do: true
   defp planning_state?(_state), do: false

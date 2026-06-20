@@ -35,7 +35,8 @@ defmodule SymphonyElixir.Config do
           mission: boolean(),
           worker_model: String.t(),
           validator_model: String.t(),
-          spec_model: String.t()
+          spec_model: String.t(),
+          plan_approval: String.t()
         }
   @type runtime_adapter :: String.t()
 
@@ -187,7 +188,8 @@ defmodule SymphonyElixir.Config do
          mission: settings.droid.mission,
          worker_model: settings.droid.worker_model,
          validator_model: settings.droid.validator_model,
-         spec_model: settings.droid.spec_model
+         spec_model: settings.droid.spec_model,
+         plan_approval: settings.droid.plan_approval
        }}
     end
   end
