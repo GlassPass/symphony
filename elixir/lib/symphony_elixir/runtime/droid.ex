@@ -11,6 +11,7 @@ defmodule SymphonyElixir.Runtime.Droid do
   @branch_marker "__SYMPHONY_DROID_BRANCH__"
   @exit_marker "__SYMPHONY_DROID_EXIT__"
   @jsonrpc_initialize_id "symphony-droid-init"
+  @jsonrpc_load_session_id "symphony-droid-load-session"
   @jsonrpc_add_user_message_id "symphony-droid-add-user-message"
   @jsonrpc_close_session_id "symphony-droid-close-session"
   # Factory stream envelope constants observed from live droid v0.151.0.
@@ -21,10 +22,13 @@ defmodule SymphonyElixir.Runtime.Droid do
   @jsonrpc_idle_guard_min_ms 100
   @jsonrpc_idle_guard_max_ms 60_000
   @jsonrpc_terminal_close_drain_ms 250
-  @non_interactive_ask_user_answer "This is a non-interactive Planning run. Use your best judgment and record unresolved decisions under the Questions section."
+  @parked_result_contract "symphony_droid_parked_result_v1"
+  @parked_resume_marker "symphony:droid-parked-resume"
   @permission_never_comment "Symphony is running unattended with approval_policy: never, so this permission request was denied."
   @permission_routine_comment "Symphony initialized Planning with autonomyLevel=high; this residual low/medium permission request was approved once."
   @permission_exit_spec_mode_comment "Approved ExitSpecMode for this non-interactive Planning spec turn after capturing the plan."
+  @permission_human_approved_comment "Human approved this parked beyond-high permission; proceeding once."
+  @permission_human_denied_comment "Human denied this parked beyond-high permission request."
 
   @type session :: %{
           required(:runtime_adapter) => String.t(),
@@ -121,10 +125,22 @@ defmodule SymphonyElixir.Runtime.Droid do
   end
 
   defp await_planning_jsonrpc_completion(port, settings, prompt, issue, started_at_ms, metadata, on_message, cleanup_context) do
-    state = %{
+    resume = planning_parked_resume(issue, prompt)
+
+    state = initial_jsonrpc_state(settings, resume)
+
+    if is_map(resume) do
+      await_planning_jsonrpc_resume(port, settings, resume, started_at_ms, metadata, on_message, cleanup_context, state)
+    else
+      await_planning_jsonrpc_start(port, settings, prompt, issue, started_at_ms, metadata, on_message, cleanup_context, state)
+    end
+  end
+
+  defp initial_jsonrpc_state(settings, resume) do
+    %{
       output: "",
       pending_line: "",
-      session_id: nil,
+      session_id: parked_resume_session_id(resume),
       model_id: planning_spec_model(settings),
       text_chunks: [],
       structured_output: %{},
@@ -133,9 +149,14 @@ defmodule SymphonyElixir.Runtime.Droid do
       close_sent?: false,
       idle_guard_started_at_ms: nil,
       idle_guard_reason: nil,
-      planning_spec_path: true
+      planning_spec_path: true,
+      planning_resume: resume,
+      permission_resume_decision: permission_resume_decision(resume),
+      parked_result: nil
     }
+  end
 
+  defp await_planning_jsonrpc_start(port, settings, prompt, issue, started_at_ms, metadata, on_message, cleanup_context, state) do
     with :ok <- send_jsonrpc_message(port, initialize_session_message(settings, metadata.workspace_path, issue)),
          {:ok, state} <-
            await_jsonrpc_initialization(port, settings, started_at_ms, metadata, on_message, cleanup_context, state),
@@ -143,19 +164,76 @@ defmodule SymphonyElixir.Runtime.Droid do
       await_jsonrpc_completion(port, settings, started_at_ms, metadata, on_message, cleanup_context, state)
     else
       {:error, reason} ->
-        duration_ms = System.monotonic_time(:millisecond) - started_at_ms
-        stop_port(port, cleanup_context)
-        emit_message(on_message, :turn_failed, metadata, %{reason: reason, duration_ms: duration_ms})
-        {:error, reason}
+        fail_jsonrpc_startup(port, started_at_ms, metadata, on_message, cleanup_context, reason)
     end
   end
 
+  defp await_planning_jsonrpc_resume(port, settings, resume, started_at_ms, metadata, on_message, cleanup_context, state) do
+    session_id = Map.fetch!(resume, "session_id")
+    answer = Map.fetch!(resume, "answer")
+
+    with :ok <- send_jsonrpc_message(port, load_session_message(session_id)),
+         {:ok, state} <-
+           await_jsonrpc_load_session(port, settings, started_at_ms, metadata, on_message, cleanup_context, state),
+         :ok <- send_jsonrpc_message(port, add_user_message_message(answer)) do
+      await_jsonrpc_completion(port, settings, started_at_ms, metadata, on_message, cleanup_context, state)
+    else
+      {:error, reason} ->
+        fail_jsonrpc_startup(port, started_at_ms, metadata, on_message, cleanup_context, reason)
+    end
+  end
+
+  defp fail_jsonrpc_startup(port, started_at_ms, metadata, on_message, cleanup_context, reason) do
+    duration_ms = System.monotonic_time(:millisecond) - started_at_ms
+    stop_port(port, cleanup_context)
+    emit_message(on_message, :turn_failed, metadata, %{reason: reason, duration_ms: duration_ms})
+    {:error, reason}
+  end
+
   defp await_jsonrpc_initialization(port, settings, started_at_ms, metadata, on_message, cleanup_context, state) do
+    await_jsonrpc_response(
+      port,
+      @jsonrpc_initialize_id,
+      :droid_jsonrpc_initialize_timeout,
+      settings,
+      started_at_ms,
+      metadata,
+      on_message,
+      cleanup_context,
+      state
+    )
+  end
+
+  defp await_jsonrpc_load_session(port, settings, started_at_ms, metadata, on_message, cleanup_context, state) do
+    await_jsonrpc_response(
+      port,
+      @jsonrpc_load_session_id,
+      :droid_jsonrpc_load_session_timeout,
+      settings,
+      started_at_ms,
+      metadata,
+      on_message,
+      cleanup_context,
+      state
+    )
+  end
+
+  defp await_jsonrpc_response(
+         port,
+         expected_id,
+         timeout_reason,
+         settings,
+         started_at_ms,
+         metadata,
+         on_message,
+         cleanup_context,
+         state
+       ) do
     elapsed_ms = System.monotonic_time(:millisecond) - started_at_ms
     remaining_ms = settings.turn_timeout_ms - elapsed_ms
 
     if remaining_ms <= 0 do
-      {:error, :droid_jsonrpc_initialize_timeout}
+      {:error, timeout_reason}
     else
       receive_timeout_ms = min(heartbeat_interval_ms(settings), remaining_ms)
 
@@ -170,7 +248,7 @@ defmodule SymphonyElixir.Runtime.Droid do
           emit_output_activity(on_message, metadata, duration_ms)
 
           case Jason.decode(to_string(line)) do
-            {:ok, %{"id" => @jsonrpc_initialize_id, "result" => result}} ->
+            {:ok, %{"id" => ^expected_id, "result" => result}} ->
               {:ok, maybe_put_jsonrpc_session_id(state, jsonrpc_session_id(result))}
 
             {:ok, %{"id" => _id, "error" => error}} ->
@@ -179,8 +257,10 @@ defmodule SymphonyElixir.Runtime.Droid do
             _ ->
               case handle_jsonrpc_line(port, line, metadata, on_message, state) do
                 {:ok, state} ->
-                  await_jsonrpc_initialization(
+                  await_jsonrpc_response(
                     port,
+                    expected_id,
+                    timeout_reason,
                     settings,
                     started_at_ms,
                     metadata,
@@ -188,6 +268,12 @@ defmodule SymphonyElixir.Runtime.Droid do
                     cleanup_context,
                     state
                   )
+
+                {:parked, _state} ->
+                  {:error, {:droid_jsonrpc_parked_before_response, expected_id}}
+
+                {:terminal, _state} ->
+                  {:error, {:droid_jsonrpc_terminal_before_response, expected_id}}
 
                 {:error, reason, _state} ->
                   {:error, reason}
@@ -197,8 +283,10 @@ defmodule SymphonyElixir.Runtime.Droid do
         {^port, {:data, {:noeol, chunk}}} ->
           state = %{state | pending_line: state.pending_line <> to_string(chunk)}
 
-          await_jsonrpc_initialization(
+          await_jsonrpc_response(
             port,
+            expected_id,
+            timeout_reason,
             settings,
             started_at_ms,
             metadata,
@@ -215,8 +303,10 @@ defmodule SymphonyElixir.Runtime.Droid do
           metadata = output_metadata(state.output <> state.pending_line, duration_ms, metadata)
           emit_heartbeat(on_message, metadata, settings, duration_ms)
 
-          await_jsonrpc_initialization(
+          await_jsonrpc_response(
             port,
+            expected_id,
+            timeout_reason,
             settings,
             started_at_ms,
             metadata,
@@ -261,6 +351,9 @@ defmodule SymphonyElixir.Runtime.Droid do
 
             {:terminal, state} ->
               complete_jsonrpc_terminal_planning_turn(port, settings, started_at_ms, metadata, on_message, cleanup_context, state)
+
+            {:parked, state} ->
+              complete_jsonrpc_parked_planning_turn(port, settings, started_at_ms, metadata, on_message, cleanup_context, state)
 
             {:error, reason, state} ->
               stop_port(port, cleanup_context)
@@ -419,44 +512,75 @@ defmodule SymphonyElixir.Runtime.Droid do
       {:ok, %{"id" => @jsonrpc_initialize_id, "result" => result}} ->
         {:ok, %{state | session_id: jsonrpc_session_id(result) || state.session_id}}
 
-      {:ok, %{"method" => "droid.ask_user", "id" => id, "params" => params} = payload} ->
-        answer = ask_user_response(params)
-        :ok = send_jsonrpc_response(port, id, answer)
+      {:ok, %{"method" => "droid.ask_user", "id" => _id, "params" => params} = payload} ->
+        case ask_user_parked_result(params, state) do
+          {:ok, parked_result} ->
+            emit_message(on_message, :tool_input_parked, metadata, %{
+              payload: payload,
+              raw: line,
+              kind: "ask_user",
+              session_id: Map.get(parked_result, "session_id")
+            })
 
-        emit_message(on_message, :tool_input_auto_answered, metadata, %{
-          payload: payload,
-          raw: line,
-          answer: @non_interactive_ask_user_answer
-        })
+            {:parked, %{state | parked_result: parked_result}}
 
-        {:ok, state}
+          {:error, reason} ->
+            {:error, reason, state}
+        end
 
       {:ok, %{"method" => "droid.request_permission", "id" => id} = payload} ->
         decision = request_permission_decision(payload, state)
-        state = maybe_put_exitspecmode_structured_output(state, payload, decision)
-        response = %{"selectedOption" => decision.selected_option, "comment" => decision.comment}
-        :ok = send_jsonrpc_response(port, id, response)
 
-        log_permission_decision(decision, payload, metadata)
+        if permission_should_park?(decision, state) do
+          case permission_parked_result(payload, state) do
+            {:ok, parked_result} ->
+              Logger.warning(
+                "Droid JSON-RPC request_permission parked for human decision issue_identifier=#{Map.get(metadata, :issue_identifier)} tool_names=#{inspect(permission_tool_names(payload))}"
+              )
 
-        emit_message(on_message, decision.event, metadata, %{
-          payload: payload,
-          raw: line,
-          decision: decision.selected_option,
-          reason: decision.reason
-        })
+              emit_message(on_message, :permission_parked_for_human, metadata, %{
+                payload: payload,
+                raw: line,
+                kind: "permission_escalation",
+                session_id: Map.get(parked_result, "session_id"),
+                reason: decision.reason
+              })
 
-        state =
-          if decision.selected_option == "cancel" do
-            maybe_start_jsonrpc_idle_guard(state, :permission_denied)
-          else
-            mark_jsonrpc_progress(state)
+              {:parked, %{state | parked_result: parked_result}}
+
+            {:error, reason} ->
+              {:error, reason, state}
           end
-
-        if decision.reason == :exit_spec_mode_approved do
-          {:terminal, state}
         else
-          {:ok, state}
+          state = maybe_put_exitspecmode_structured_output(state, payload, decision)
+          response = %{"selectedOption" => decision.selected_option, "comment" => decision.comment}
+          :ok = send_jsonrpc_response(port, id, response)
+
+          log_permission_decision(decision, payload, metadata)
+
+          emit_message(on_message, decision.event, metadata, %{
+            payload: payload,
+            raw: line,
+            decision: decision.selected_option,
+            reason: decision.reason
+          })
+
+          state =
+            state
+            |> maybe_consume_permission_resume_decision(decision)
+            |> then(fn state ->
+              if decision.selected_option == "cancel" do
+                maybe_start_jsonrpc_idle_guard(state, :permission_denied)
+              else
+                mark_jsonrpc_progress(state)
+              end
+            end)
+
+          if decision.reason == :exit_spec_mode_approved do
+            {:terminal, state}
+          else
+            {:ok, state}
+          end
         end
 
       {:ok, %{"method" => "droid.session_notification"} = payload} ->
@@ -657,6 +781,94 @@ defmodule SymphonyElixir.Runtime.Droid do
     end
   end
 
+  defp complete_jsonrpc_parked_planning_turn(port, settings, started_at_ms, metadata, on_message, cleanup_context, state) do
+    duration_ms = System.monotonic_time(:millisecond) - started_at_ms
+    result = state.parked_result || %{}
+    summary = first_string(result, ["summary"]) || "Planning paused for human input"
+    raw_output = state.output <> state.pending_line
+
+    execution_identity = parse_execution_identity(raw_output)
+    branch = parse_branch(raw_output)
+
+    metadata =
+      raw_output
+      |> output_metadata(duration_ms, metadata)
+      |> Map.put(:session_id, Map.get(result, "session_id") || state.session_id || metadata.session_id)
+      |> Map.put(:model_id, state.model_id)
+      |> maybe_put(:execution_identity, execution_identity)
+      |> maybe_put(:branch, branch)
+
+    case write_planning_parked_phase_result(metadata, result) do
+      :ok ->
+        {close_result, close_output} = close_and_stop_jsonrpc_terminal(port, settings, cleanup_context, state)
+        raw_output = raw_output <> close_output
+        duration_ms = System.monotonic_time(:millisecond) - started_at_ms
+        exit_code = terminal_close_exit_code(close_result) || parse_exit_code(raw_output)
+
+        metadata =
+          raw_output
+          |> output_metadata(duration_ms, metadata)
+          |> maybe_put(:exit_code, exit_code)
+
+        payload = %{
+          "session_id" => metadata.session_id,
+          "model_id" => state.model_id,
+          "status" => "needs_input",
+          "summary" => summary,
+          "usage" => state.usage,
+          "result" => result
+        }
+
+        emit_message(on_message, :turn_completed, metadata, %{
+          payload: payload,
+          raw: raw_output,
+          usage: state.usage,
+          summary: summary,
+          structured_output: result,
+          status: "needs_input",
+          planning_spec_complete: true,
+          planning_spec_parked: true
+        })
+
+        {:ok,
+         %{
+           result: result,
+           summary: summary,
+           status: "needs_input",
+           session_id: metadata.session_id,
+           model_id: state.model_id,
+           usage: state.usage,
+           log_path: metadata.log_path,
+           exit_code: exit_code,
+           duration_ms: duration_ms,
+           execution_identity: execution_identity,
+           branch: branch,
+           planning_spec_complete: true,
+           planning_spec_parked: true
+         }}
+
+      {:error, reason} ->
+        {close_result, close_output} = close_and_stop_jsonrpc_terminal(port, settings, cleanup_context, state)
+
+        raw_output = raw_output <> close_output
+        duration_ms = System.monotonic_time(:millisecond) - started_at_ms
+        exit_code = terminal_close_exit_code(close_result) || parse_exit_code(raw_output)
+
+        metadata =
+          raw_output
+          |> output_metadata(duration_ms, metadata)
+          |> maybe_put(:exit_code, exit_code)
+
+        fail_jsonrpc_terminal_planning_turn(
+          on_message,
+          metadata,
+          raw_output,
+          {:planning_phase_result_write_failed, reason},
+          "failed to write parked planning phase-result.json"
+        )
+    end
+  end
+
   defp close_and_stop_jsonrpc_terminal(port, settings, cleanup_context, state) do
     ensure_jsonrpc_close_sent(port, state)
     {close_result, close_output} = drain_jsonrpc_terminal_close(port, jsonrpc_terminal_close_drain_ms(settings))
@@ -692,6 +904,21 @@ defmodule SymphonyElixir.Runtime.Droid do
   end
 
   defp write_planning_phase_result(_metadata, _result), do: {:error, :invalid_planning_phase_result}
+
+  defp write_planning_parked_phase_result(%{workspace_path: workspace, worker_host: worker_host}, result)
+       when is_binary(workspace) and is_map(result) do
+    encoded = Jason.encode!(result)
+
+    case worker_host do
+      worker_host when is_binary(worker_host) and worker_host != "" ->
+        write_remote_phase_result(worker_host, workspace, encoded)
+
+      _ ->
+        write_local_phase_result(workspace, encoded)
+    end
+  end
+
+  defp write_planning_parked_phase_result(_metadata, _result), do: {:error, :invalid_planning_phase_result}
 
   defp planning_phase_result_payload(result) when is_map(result) do
     title = first_string(result, ["title"])
@@ -1152,6 +1379,17 @@ defmodule SymphonyElixir.Runtime.Droid do
     )
   end
 
+  defp load_session_message(session_id) do
+    jsonrpc_request_frame(
+      @jsonrpc_load_session_id,
+      "droid.load_session",
+      %{
+        "sessionId" => session_id,
+        "loadAllMessages" => false
+      }
+    )
+  end
+
   defp add_user_message_message(prompt) do
     jsonrpc_request_frame(
       @jsonrpc_add_user_message_id,
@@ -1208,73 +1446,240 @@ defmodule SymphonyElixir.Runtime.Droid do
     ArgumentError -> {:error, :droid_jsonrpc_port_closed}
   end
 
-  defp ask_user_response(params) when is_map(params) do
-    %{
-      "cancelled" => false,
-      "answers" => ask_user_answers(params)
-    }
+  defp planning_parked_resume(issue, prompt) do
+    [issue_description(issue), prompt]
+    |> Enum.reject(&is_nil/1)
+    |> Enum.find_value(&extract_parked_resume/1)
   end
 
-  defp ask_user_answers(%{"questions" => questions}) when is_list(questions) do
-    Enum.map(questions, fn question ->
-      %{
-        "index" => question_index(question),
-        "question" => question_text(question),
-        "answer" => @non_interactive_ask_user_answer
-      }
+  defp extract_parked_resume(text) when is_binary(text) do
+    with json when is_binary(json) <- parked_resume_json(text),
+         {:ok, payload} <- Jason.decode(json),
+         normalized when is_map(normalized) <- normalize_parked_resume(payload) do
+      normalized
+    else
+      _ -> nil
+    end
+  end
+
+  defp extract_parked_resume(_text), do: nil
+
+  defp parked_resume_json(text) do
+    html_pattern = ~r/<!--\s*symphony:droid-parked-resume\s*(\{.*?\})\s*-->/s
+    fence_pattern = ~r/```symphony-droid-parked-resume\s*(\{.*?\})\s*```/s
+    line_pattern = ~r/symphony:droid-parked-resume\s+(\{.*\})/
+
+    [html_pattern, fence_pattern, line_pattern]
+    |> Enum.find_value(fn pattern ->
+      case Regex.run(pattern, text) do
+        [_match, json] -> String.trim(json)
+        _no_match -> nil
+      end
     end)
   end
 
-  defp ask_user_answers(%{"question" => question}) when is_binary(question) do
-    [
-      %{
-        "index" => 1,
-        "question" => question,
-        "answer" => @non_interactive_ask_user_answer
-      }
-    ]
+  defp normalize_parked_resume(payload) when is_map(payload) do
+    session_id = first_string(payload, ["session_id", "sessionId", "droid_session_id", "droidSessionId"])
+    answer = first_string(payload, ["answer", "reply", "message", "text"])
+    kind = first_string(payload, ["kind"]) || "ask_user"
+
+    if is_binary(session_id) and is_binary(answer) do
+      payload
+      |> Map.put("kind", kind)
+      |> Map.put("session_id", session_id)
+      |> Map.put("answer", answer)
+    end
   end
 
-  defp ask_user_answers(%{"prompt" => prompt}) when is_binary(prompt) do
-    [
-      %{
-        "index" => 1,
-        "question" => prompt,
-        "answer" => @non_interactive_ask_user_answer
-      }
-    ]
+  defp normalize_parked_resume(_payload), do: nil
+
+  defp parked_resume_session_id(%{"session_id" => session_id}) when is_binary(session_id), do: session_id
+  defp parked_resume_session_id(_resume), do: nil
+
+  defp permission_resume_decision(%{"kind" => "permission_escalation"} = resume) do
+    resume
+    |> first_string(["decision", "selected_option", "selectedOption", "choice", "answer"])
+    |> permission_resume_decision_from_text()
   end
 
-  defp ask_user_answers(_params) do
-    [
-      %{
-        "index" => 1,
-        "question" => "Operator input requested",
-        "answer" => @non_interactive_ask_user_answer
-      }
-    ]
+  defp permission_resume_decision(_resume), do: nil
+
+  defp permission_resume_decision_from_text(text) when is_binary(text) do
+    normalized =
+      text
+      |> String.trim()
+      |> String.downcase()
+
+    cond do
+      normalized =~ ~r/\b(approve|approved|allow|allowed|proceed|yes|accept)\b/ -> :approve_once
+      normalized =~ ~r/\b(deny|denied|reject|rejected|cancel|no)\b/ -> :deny
+      true -> nil
+    end
   end
 
-  defp question_index(%{"index" => index}) when is_integer(index), do: index
-  defp question_index(_question), do: 1
+  defp permission_resume_decision_from_text(_text), do: nil
 
-  defp question_text(%{"question" => question}) when is_binary(question), do: question
-  defp question_text(%{"prompt" => prompt}) when is_binary(prompt), do: prompt
-  defp question_text(_question), do: "Operator input requested"
+  defp ask_user_parked_result(params, state) when is_map(params) do
+    with {:ok, session_id} <- parked_session_id(state) do
+      question = ask_user_question(params)
+      options = ask_user_options(params)
+
+      {:ok,
+       parked_phase_result(%{
+         "kind" => "ask_user",
+         "session_id" => session_id,
+         "summary" => "Planning paused for human input",
+         "question" => question,
+         "options" => options,
+         "ask_user" => %{
+           "tool_call_id" => first_string(params, ["toolCallId", "tool_call_id"]),
+           "questions" => Map.get(params, "questions") || []
+         }
+       })}
+    end
+  end
+
+  defp ask_user_parked_result(_params, state) do
+    with {:ok, session_id} <- parked_session_id(state) do
+      {:ok,
+       parked_phase_result(%{
+         "kind" => "ask_user",
+         "session_id" => session_id,
+         "summary" => "Planning paused for human input",
+         "question" => "Droid requested operator input.",
+         "options" => []
+       })}
+    end
+  end
+
+  defp permission_parked_result(payload, state) do
+    with {:ok, session_id} <- parked_session_id(state) do
+      tool_names = permission_tool_names(payload)
+      commands = permission_commands(payload)
+      question = permission_escalation_question(tool_names, commands)
+
+      {:ok,
+       parked_phase_result(%{
+         "kind" => "permission_escalation",
+         "session_id" => session_id,
+         "summary" => "Planning paused for a human permission decision",
+         "question" => question,
+         "options" => ["Approve once", "Deny"],
+         "permission" => %{
+           "tool_names" => tool_names,
+           "commands" => commands
+         }
+       })}
+    end
+  end
+
+  defp parked_session_id(%{session_id: session_id}) when is_binary(session_id) and session_id != "" do
+    {:ok, session_id}
+  end
+
+  defp parked_session_id(_state), do: {:error, :droid_jsonrpc_missing_session_id_for_park}
+
+  defp parked_phase_result(attrs) when is_map(attrs) do
+    session_id = Map.fetch!(attrs, "session_id")
+    kind = Map.fetch!(attrs, "kind")
+
+    %{
+      "phase" => "planning",
+      "outcome" => "needs_input",
+      "contract" => @parked_result_contract,
+      "kind" => kind,
+      "summary" => Map.fetch!(attrs, "summary"),
+      "question" => Map.fetch!(attrs, "question"),
+      "options" => Map.get(attrs, "options", []),
+      "session_id" => session_id,
+      "droid_session_id" => session_id,
+      "resume" => %{
+        "marker" => @parked_resume_marker,
+        "required_fields" => ["kind", "session_id", "answer"]
+      }
+    }
+    |> Map.merge(Map.drop(attrs, ["kind", "session_id", "summary", "question", "options"]))
+  end
+
+  defp ask_user_question(params) do
+    question = ask_user_primary_question(params)
+
+    first_string(question || %{}, ["question", "prompt"]) ||
+      first_string(params, ["question", "prompt"]) ||
+      "Droid requested operator input."
+  end
+
+  defp ask_user_options(params) do
+    question = ask_user_primary_question(params) || %{}
+
+    (Map.get(question, "options") || Map.get(params, "options") || [])
+    |> List.wrap()
+    |> Enum.map(&option_label/1)
+    |> Enum.reject(&is_nil/1)
+    |> Enum.uniq()
+  end
+
+  defp ask_user_primary_question(%{"questions" => [question | _rest]}) when is_map(question), do: question
+  defp ask_user_primary_question(_params), do: nil
+
+  defp option_label(option) when is_binary(option) do
+    option
+    |> String.replace(~r/\s+/, " ")
+    |> String.trim()
+    |> case do
+      "" -> nil
+      label -> label
+    end
+  end
+
+  defp option_label(option) when is_map(option) do
+    option
+    |> first_string(["label", "text", "value", "id", "name"])
+    |> option_label()
+  end
+
+  defp option_label(_option), do: nil
+
+  defp permission_escalation_question(tool_names, commands) do
+    tool_text =
+      case tool_names do
+        [] -> "an action"
+        names -> Enum.join(names, ", ")
+      end
+
+    command_text =
+      case commands do
+        [] -> ""
+        values -> " Requested command: #{Enum.join(values, "; ")}."
+      end
+
+    "Droid requested beyond-high permission for #{tool_text}.#{command_text} Approve once or deny?"
+  end
 
   defp request_permission_decision(payload, state) do
     proceed_option = permission_proceed_once_option(payload)
     exit_spec_mode? = planning_spec_state?(state) and exit_spec_mode_structured_output(payload) != nil
     routine? = low_or_medium_permission_request?(payload)
+    human_permission_decision = Map.get(state, :permission_resume_decision)
 
     selected_option =
       cond do
         exit_spec_mode? and is_binary(proceed_option) -> proceed_option
         routine? and is_binary(proceed_option) -> proceed_option
+        human_permission_decision == :approve_once and is_binary(proceed_option) -> proceed_option
         true -> "cancel"
       end
 
     cond do
+      selected_option == "cancel" and human_permission_decision == :deny ->
+        %{
+          selected_option: selected_option,
+          comment: @permission_human_denied_comment,
+          event: :permission_human_denied,
+          reason: :human_denied_beyond_high,
+          consume_permission_resume_decision: true
+        }
+
       selected_option == "cancel" ->
         %{
           selected_option: selected_option,
@@ -1291,6 +1696,15 @@ defmodule SymphonyElixir.Runtime.Droid do
           reason: :exit_spec_mode_approved
         }
 
+      human_permission_decision == :approve_once ->
+        %{
+          selected_option: selected_option,
+          comment: @permission_human_approved_comment,
+          event: :permission_human_approved,
+          reason: :human_approved_beyond_high,
+          consume_permission_resume_decision: true
+        }
+
       true ->
         %{
           selected_option: selected_option,
@@ -1300,6 +1714,18 @@ defmodule SymphonyElixir.Runtime.Droid do
         }
     end
   end
+
+  defp permission_should_park?(%{selected_option: "cancel", reason: :beyond_high_or_unknown}, state) do
+    planning_spec_state?(state) and is_nil(Map.get(state, :permission_resume_decision))
+  end
+
+  defp permission_should_park?(_decision, _state), do: false
+
+  defp maybe_consume_permission_resume_decision(state, %{consume_permission_resume_decision: true}) do
+    Map.put(state, :permission_resume_decision, nil)
+  end
+
+  defp maybe_consume_permission_resume_decision(state, _decision), do: state
 
   defp permission_denial_reason(payload, state, routine?) do
     cond do
@@ -1449,6 +1875,15 @@ defmodule SymphonyElixir.Runtime.Droid do
     |> permission_tool_uses()
     |> Enum.map(&permission_tool_name/1)
     |> Enum.reject(&is_nil/1)
+    |> Enum.uniq()
+  end
+
+  defp permission_commands(payload) do
+    payload
+    |> permission_tool_uses()
+    |> Enum.map(&permission_command/1)
+    |> Enum.reject(&is_nil/1)
+    |> Enum.uniq()
   end
 
   defp permission_impact_level(tool_use) do
@@ -1752,6 +2187,10 @@ defmodule SymphonyElixir.Runtime.Droid do
   defp issue_title(%{title: title}) when is_binary(title), do: title
   defp issue_title(%{"title" => title}) when is_binary(title), do: title
   defp issue_title(_issue), do: "Planning"
+
+  defp issue_description(%{description: description}) when is_binary(description), do: description
+  defp issue_description(%{"description" => description}) when is_binary(description), do: description
+  defp issue_description(_issue), do: nil
 
   defp append_prompt(argv, :redacted_prompt), do: argv ++ ["[prompt redacted]"]
   defp append_prompt(argv, prompt) when is_binary(prompt), do: argv ++ [prompt]
