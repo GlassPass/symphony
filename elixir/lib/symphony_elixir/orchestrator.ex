@@ -229,15 +229,21 @@ defmodule SymphonyElixir.Orchestrator do
   end
 
   defp schedule_agent_down_retry(state, issue_id, running_entry, :normal, session_id) do
-    Logger.info("Agent task completed for issue_id=#{issue_id} session_id=#{session_id}; scheduling active-state continuation check")
+    if terminal_planning_spec_completion?(running_entry) do
+      Logger.info("Agent task completed for issue_id=#{issue_id} session_id=#{session_id} after terminal Planning spec completion; suppressing active-state continuation check")
 
-    state
-    |> complete_issue(issue_id)
-    |> schedule_issue_retry(
-      issue_id,
-      1,
-      retry_metadata_from_running(running_entry, %{delay_type: :continuation}, state.config)
-    )
+      complete_issue(state, issue_id)
+    else
+      Logger.info("Agent task completed for issue_id=#{issue_id} session_id=#{session_id}; scheduling active-state continuation check")
+
+      state
+      |> complete_issue(issue_id)
+      |> schedule_issue_retry(
+        issue_id,
+        1,
+        retry_metadata_from_running(running_entry, %{delay_type: :continuation}, state.config)
+      )
+    end
   end
 
   defp schedule_agent_down_retry(state, issue_id, running_entry, reason, session_id) do
@@ -259,6 +265,24 @@ defmodule SymphonyElixir.Orchestrator do
       )
     )
   end
+
+  defp terminal_planning_spec_completion?(running_entry) when is_map(running_entry) do
+    planning_spec_complete?(running_entry) and
+      (planning_phase?(Map.get(running_entry, :phase)) or planning_issue?(Map.get(running_entry, :issue)))
+  end
+
+  defp terminal_planning_spec_completion?(_running_entry), do: false
+
+  defp planning_spec_complete?(running_entry) when is_map(running_entry) do
+    Map.get(running_entry, :planning_spec_complete) == true or
+      Map.get(running_entry, "planning_spec_complete") == true
+  end
+
+  defp planning_phase?(phase) when is_binary(phase), do: normalize_issue_state(phase) == "planning"
+  defp planning_phase?(_phase), do: false
+
+  defp planning_issue?(%Issue{} = issue), do: runtime_phase_for_issue(issue) == "planning"
+  defp planning_issue?(_issue), do: false
 
   defp maybe_dispatch(%State{} = state) do
     if configuration_error?(state) do
@@ -1794,6 +1818,7 @@ defmodule SymphonyElixir.Orchestrator do
         status: runtime_metadata_value(running_entry, runtime_metadata, :status),
         failure_reason: runtime_metadata_value(running_entry, runtime_metadata, :failure_reason),
         timeout_reason: runtime_metadata_value(running_entry, runtime_metadata, :timeout_reason),
+        planning_spec_complete: runtime_metadata_value(running_entry, runtime_metadata, :planning_spec_complete),
         turn_count: turn_count_for_update(turn_count, running_entry.session_id, update)
       }),
       token_delta
@@ -1863,7 +1888,8 @@ defmodule SymphonyElixir.Orchestrator do
       phase: metadata_value(update, [:phase, "phase"]),
       status: runtime_status_for_update(update),
       failure_reason: failure_reason_for_update(update),
-      timeout_reason: timeout_reason_for_update(update)
+      timeout_reason: timeout_reason_for_update(update),
+      planning_spec_complete: metadata_value(update, [:planning_spec_complete, "planning_spec_complete"])
     }
   end
 

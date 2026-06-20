@@ -678,6 +678,63 @@ defmodule SymphonyElixir.CoreTest do
     assert_due_in_range(due_at_ms, 500, 1_100)
   end
 
+  @tag :orchestrator_terminal_no_redispatch
+  test "terminal Planning completion update suppresses normal-exit continuation retry" do
+    issue_id = "issue-terminal-planning"
+    ref = make_ref()
+    orchestrator_name = Module.concat(__MODULE__, :TerminalPlanningCompletionOrchestrator)
+    {:ok, pid} = Orchestrator.start_link(name: orchestrator_name)
+
+    on_exit(fn ->
+      if Process.alive?(pid) do
+        Process.exit(pid, :normal)
+      end
+    end)
+
+    initial_state = :sys.get_state(pid)
+
+    running_entry = %{
+      pid: self(),
+      ref: ref,
+      identifier: "MT-TERMINAL-PLANNING",
+      issue: %Issue{id: issue_id, identifier: "MT-TERMINAL-PLANNING", state: "Planning"},
+      phase: "planning",
+      session_id: nil,
+      started_at: DateTime.utc_now()
+    }
+
+    :sys.replace_state(pid, fn _ ->
+      initial_state
+      |> Map.put(:running, %{issue_id => running_entry})
+      |> Map.put(:claimed, MapSet.new([issue_id]))
+      |> Map.put(:retry_attempts, %{})
+    end)
+
+    send(pid, {
+      :codex_worker_update,
+      issue_id,
+      %{
+        event: :turn_completed,
+        timestamp: DateTime.utc_now(),
+        session_id: "droid-terminal-planning-session",
+        planning_spec_complete: true
+      }
+    })
+
+    Process.sleep(50)
+    state_after_update = :sys.get_state(pid)
+    assert state_after_update.running[issue_id].planning_spec_complete == true
+
+    send(pid, {:DOWN, ref, :process, self(), :normal})
+    Process.sleep(50)
+    state = :sys.get_state(pid)
+
+    refute Map.has_key?(state.running, issue_id)
+    assert MapSet.member?(state.completed, issue_id)
+    assert MapSet.member?(state.claimed, issue_id)
+    refute Map.has_key?(state.retry_attempts, issue_id)
+  end
+
   test "abnormal worker exit increments retry attempt progressively" do
     issue_id = "issue-crash"
     ref = make_ref()
