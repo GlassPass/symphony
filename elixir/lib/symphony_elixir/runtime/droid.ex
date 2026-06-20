@@ -1459,7 +1459,7 @@ defmodule SymphonyElixir.Runtime.Droid do
 
   defp extract_parked_resume(text) when is_binary(text) do
     with json when is_binary(json) <- parked_resume_json(text),
-         {:ok, payload} <- Jason.decode(json),
+         payload when is_map(payload) <- decode_parked_resume_payload(json),
          normalized when is_map(normalized) <- normalize_parked_resume(payload) do
       normalized
     else
@@ -1470,8 +1470,8 @@ defmodule SymphonyElixir.Runtime.Droid do
   defp extract_parked_resume(_text), do: nil
 
   defp parked_resume_json(text) do
-    html_pattern = ~r/<!--\s*symphony:droid-parked-resume\s*(\{.*?\})\s*-->/s
-    fence_pattern = ~r/```symphony-droid-parked-resume\s*(\{.*?\})\s*```/s
+    html_pattern = ~r/<!--\s*symphony:droid-parked-resume\s*(.*?)\s*-->/s
+    fence_pattern = ~r/```symphony-droid-parked-resume\s*(.*?)\s*```/s
     line_pattern = ~r/symphony:droid-parked-resume\s+(\{.*\})/
 
     [html_pattern, fence_pattern, line_pattern]
@@ -1481,6 +1481,32 @@ defmodule SymphonyElixir.Runtime.Droid do
         _no_match -> nil
       end
     end)
+  end
+
+  defp decode_parked_resume_payload(json) do
+    case Jason.decode(json) do
+      {:ok, payload} when is_map(payload) ->
+        payload
+
+      _ ->
+        fallback_parked_resume_payload(json)
+    end
+  end
+
+  defp fallback_parked_resume_payload(json) do
+    with [_, session_id] <- Regex.run(~r/"session_id"\s*:\s*"([^"]+)"/, json),
+         [_, answer_json] <- Regex.run(~r/"answer"\s*:\s*"((?:\\.|[^"])*)"\s*}\s*$/s, json),
+         {:ok, %{"answer" => answer}} <- Jason.decode(~s({"answer":"#{answer_json}"})) do
+      kind =
+        case Regex.run(~r/"kind"\s*:\s*"([^"]+)"/, json) do
+          [_, value] -> value
+          _ -> "ask_user"
+        end
+
+      %{"kind" => kind, "session_id" => session_id, "answer" => answer}
+    else
+      _ -> nil
+    end
   end
 
   defp normalize_parked_resume(payload) when is_map(payload) do

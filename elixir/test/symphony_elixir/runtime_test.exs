@@ -933,7 +933,7 @@ defmodule SymphonyElixir.RuntimeTest do
 
       resume_marker = """
       <!-- symphony:droid-parked-resume
-      {"kind":"ask_user","session_id":"droid-ask-park-session","answer":"Use Postgres for the plan."}
+      {"kind":"ask_user","session_id":"droid-ask-park-session","questions":[{"question_index":0,"question":"Which database should own the typical "audit" trail?","options":["Mongo","Postgres"]},{"question_index":1,"question":"Which cache should be used?","options":["Redis","Memory"]}],"answers":[{"question_index":0,"answer":"Postgres"},{"question_index":1,"answer":"Redis"}],"answer":"Use Postgres for the plan."}
       -->
       """
 
